@@ -36,6 +36,10 @@
 //   - Refuse at declaration what it cannot honour, with an error that wraps
 //     [errors.ErrUnsupported]. An endpoint that is accepted and then quietly
 //     treated as something less is the failure this package exists to prevent.
+//   - Keep a topic and a procedure of the same name apart: they are two endpoints. A
+//     transport with one kind of name gives each of the two names of its own, and takes
+//     for a request only what says where the answer goes. A message that passes for one
+//     has a program do what nobody asked for.
 //   - Report [ErrNotSent] only when it is certain. See there.
 //   - Ask ctx once more right before a message, a request or an answer is handed over.
 //     Encoding it, and waiting for a turn, take their time, and what was given up by then
@@ -63,7 +67,8 @@
 //   - Say so with [Sink.Fail] and [Handler.Fail] when there is no connection,
 //     whether it was lost or has yet to be made, as soon as it notices, and with
 //     [Sink.Recover] and [Handler.Recover] when there is one. A program that only
-//     waits hears of either in no other way.
+//     waits hears of either in no other way. A subscription that starts later is told
+//     as well.
 //   - Keep the last message of a retained topic across it too. [Send] takes one
 //     while there is no connection, a broker that has forgotten it is given it
 //     again, and a subscription that missed it hears it. A program sends one
@@ -125,7 +130,7 @@ type Driver interface {
 	Open(ctx context.Context) error
 
 	// Close disconnects and releases everything the driver holds, declared
-	// endpoints and goroutines included. What [Send] and [Answer] have taken goes
+	// endpoints, messages and goroutines included. What [Send] and [Answer] have taken goes
 	// out first, unless there is no connection, which Close does not wait for.
 	Close() error
 }
@@ -175,8 +180,12 @@ type Sink interface {
 	Fail(err error)
 
 	// Recover reports the same without a message, which may be long in coming: what
-	// is sent from now on arrives. So it is for when the subscription is in place
-	// again, and not only the connection. It may also be called if nothing has failed.
+	// is sent from now on arrives. So it is for when the subscription is in place,
+	// and not only the connection.
+	//
+	// That goes for one that starts while there is a connection too. The one before it
+	// may have ended while it failed, which the program knows and the driver does not. So
+	// it may also be called if nothing has failed.
 	Recover()
 }
 

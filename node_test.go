@@ -3,9 +3,11 @@ package threepio_test
 import (
 	"context"
 	"errors"
+	"runtime"
 	"testing"
 	"testing/synctest"
 	"time"
+	"weak"
 
 	"github.com/stretchr/testify/require"
 
@@ -82,6 +84,23 @@ func TestNode_Phases(t *testing.T) {
 		x.PanicsWithError(`threepio: serve "greenhouse/valve/set": the node has already been opened`,
 			func() { threepio.Handle(n, setValve, set) })
 	})
+	t.Run("while it opens nothing can be used yet, and it is too late to declare", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			x := require.New(t)
+			n := newFaulty(t, faulty.Driver{OnOpen: func(ctx context.Context, next func(context.Context) error) error {
+				time.Sleep(time.Second)
+				return next(ctx)
+			}})
+			used := use(t, n)
+			go func() { _ = n.Open(t.Context()) }()
+			synctest.Wait()
+			for op, err := range used() {
+				x.ErrorIs(err, threepio.ErrNotOpen, op)
+			}
+			x.ErrorIs(threepio.NewPublisher(n, door).Err(), threepio.ErrOpened)
+			x.ErrorIs(n.Open(t.Context()), threepio.ErrOpened)
+		})
+	})
 	t.Run("nothing can be declared after Close", func(t *testing.T) {
 		x := require.New(t)
 		n, _ := newPair(t)
@@ -108,6 +127,10 @@ func TestNode_Open(t *testing.T) {
 				if ep.Name == door.Name {
 					return errFault
 				}
+				return nil
+			},
+			OnOpen: func(context.Context, func(context.Context) error) error {
+				t.Error("there is no point in opening the transport")
 				return nil
 			},
 			OnClose: func(next func() error) error {
@@ -436,7 +459,7 @@ func TestNode_Close(t *testing.T) {
 			})
 		}
 	})
-	t.Run("so it does with what is declared too late, unless that is after it", func(t *testing.T) {
+	t.Run("so it does with what is declared too late, unless it has begun by then", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			x := require.New(t)
 			var order log
@@ -447,11 +470,15 @@ func TestNode_Close(t *testing.T) {
 			}
 			open(t, n)
 			go func() { threepio.NewPublisher(n, temperature) }()
+			go func() {
+				time.Sleep(time.Second / 2)
+				threepio.NewPublisher(n, door)
+			}()
 			synctest.Wait()
 
 			x.NoError(n.Close())
 			order.say("closed")
-			threepio.NewPublisher(n, door)
+			time.Sleep(time.Second)
 			x.Equal([]string{temperature.Name, "closed", door.Name}, order.all())
 		})
 	})
@@ -589,6 +616,40 @@ func TestNode_Close(t *testing.T) {
 		threepio.Handle(n, setValve, set)
 		require.NoError(t, n.Close())
 	})
+}
+
+// A program can run for months, so nothing may be left of what it does over and over.
+func TestNode_LeavesNothingBehind(t *testing.T) {
+	type key struct{}
+	x := require.New(t)
+	var brought []weak.Pointer[[128]int]
+	// bringing returns ctx with something in it of which it shows when nobody has it any more.
+	bringing := func(ctx context.Context) context.Context {
+		v := new([128]int)
+		brought = append(brought, weak.Make(v))
+		return context.WithValue(ctx, key{}, v)
+	}
+	net := memory.NewNetwork(driver.JSON)
+	a := newNode(t, net.Driver())
+	b := newNode(t, faulty.Driver{OnHandle: faulty.Handle(func(ctx context.Context, h driver.Handler, req driver.Message, answer driver.Answer) {
+		h.Handle(bringing(ctx), req, answer)
+	})}.On(net.Driver()))
+	p := threepio.NewPublisher(a, temperature)
+	c := threepio.NewClient(a, setValve, time.Hour)
+	threepio.Handle(b, setValve, set)
+
+	x.NoError(a.Open(bringing(t.Context())))
+	open(t, b)
+	x.NoError(p.Send(bringing(t.Context()), &reading{21}))
+	_, err := c.Call(bringing(t.Context()), &valveRequest{30})
+	x.NoError(err)
+	x.Len(brought, 4)
+	for i, v := range brought {
+		x.Eventually(func() bool {
+			runtime.GC()
+			return v.Value() == nil
+		}, 10*time.Second, time.Millisecond, "what was brought for opening, a message, a call or a request: %d", i)
+	}
 }
 
 func TestNode_OnePerPeer(t *testing.T) {

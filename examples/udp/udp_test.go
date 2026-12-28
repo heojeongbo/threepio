@@ -129,6 +129,13 @@ func TestDriver_NotSent(t *testing.T) {
 	x.NotErrorIs(err, driver.ErrRefused, "the message was not")
 }
 
+func TestDriver_Close(t *testing.T) {
+	conn := listen(t)
+	n := threepio.New(udp.New(conn, nil))
+	require.NoError(t, conn.Close()) // which was for the driver to do
+	require.ErrorIs(t, n.Close(), net.ErrClosed)
+}
+
 func TestDriver_Send(t *testing.T) {
 	x := require.New(t)
 	conn := listen(t)

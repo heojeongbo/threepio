@@ -9,9 +9,10 @@ import (
 // changes and leaves the rest to Next, whose own are found through it: see
 // [Find].
 //
-// So a layer that is there to keep something from happening has to implement every
-// operation that does it, and to be looked at again when this package gets another.
-// What it does not know of goes past it.
+// What it does not know of goes past it, and so will what this package has yet to get.
+// That is wrong for one that is there to keep something from happening. Such a one is a
+// Driver without a Next, and so no Layer: a program gets what it implements, and nothing
+// else.
 type Layer interface {
 	Driver
 

@@ -21,18 +21,22 @@ func TestPublisher_Send(t *testing.T) {
 	})
 	t.Run("nothing is sent for a context that has ended", func(t *testing.T) {
 		x := require.New(t)
-		a, b := newPair(t)
-		p := threepio.NewPublisher(a, temperature)
-		s := threepio.NewState(b, temperature, threepio.NeverStale)
-		open(t, a, b)
+		sent := 0
+		n := newFaulty(t, faulty.Driver{OnSend: func(driver.Send) driver.Send {
+			return func(context.Context, any) error { // which does not look at it
+				sent++
+				return nil
+			}
+		}})
+		p := threepio.NewPublisher(n, temperature)
+		open(t, n)
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
 
 		err := p.Send(ctx, &reading{21})
 		x.ErrorIs(err, threepio.ErrNotSent)
 		x.ErrorIs(err, context.Canceled)
-		_, ok := s.Get()
-		x.False(ok)
+		x.Zero(sent)
 	})
 	t.Run("nothing is not a message", func(t *testing.T) {
 		x := require.New(t)

@@ -73,6 +73,21 @@ func TestPacer(t *testing.T) {
 		x.Empty(got)
 		x.Zero(known)
 	})
+	bubble("one that was handed out late does not bring the next one forward", func(x *require.Assertions, p *paced) {
+		p.take("a", 1)
+		p.take("a", 2)
+		p.mu.Lock()
+		time.Sleep(time.Minute) // before its timer gets the lock
+		p.mu.Unlock()
+		got, _ := p.handed()
+		x.Equal([]int{1, 2}, got)
+		p.take("a", 3)
+		got, _ = p.handed()
+		x.Empty(got)
+		time.Sleep(time.Second)
+		got, _ = p.handed()
+		x.Equal([]int{3}, got)
+	})
 	bubble("a timer that goes off for nothing changes nothing", func(x *require.Assertions, p *paced) {
 		p.take("a", 1)
 		goesOff := func() {

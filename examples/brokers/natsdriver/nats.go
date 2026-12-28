@@ -1,14 +1,18 @@
 // Package natsdriver carries threepio over NATS, without JetStream.
 //
-// A topic is a subject, and a procedure is one that is served in a queue group. Nobody
-// keeps the last message of a subject without JetStream, so a retained topic is refused.
+// A topic is a subject, and a procedure is one that begins with "requests." and is served in
+// a queue group. Nobody keeps the last message of a subject without JetStream, so a retained
+// topic is refused.
 package natsdriver
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"maps"
+	"math"
 	"slices"
 	"strings"
 	"sync"
@@ -24,13 +28,13 @@ type conn struct {
 	opts  []nats.Option
 
 	// These grow only before Open.
-	services []service
+	services []*service
 	calling  bool // the program calls something
 
 	connecting sync.WaitGroup // an Open that was given up may still be at it
 	nc         *nats.Conn     // nil until it has connected, or knows that it has to go on trying
 	gone       chan struct{}  // closed once nats.go has nothing more to tell
-	working    sync.WaitGroup // a goroutine for each request and each write
+	working    sync.WaitGroup // a goroutine for each request and each write, and one that asks
 
 	writing chan struct{} // taken to send, which whoever waits for it can give up
 	inbox   string        // what the subjects begin with that answers come on
@@ -38,9 +42,17 @@ type conn struct {
 
 	// mu guards the rest. It is held while those who listen are told of the connection, and
 	// not while a message is delivered.
-	mu      sync.Mutex
-	closed  bool
-	readers map[*reader]struct{}
+	mu        sync.Mutex
+	closed    bool
+	listeners map[listener]struct{}
+	link      *link // nil while there is no connection
+	why       error // there is none, as far as nats.go has said
+}
+
+// listener is somebody who has subscribed, and is told whether that is of any use.
+type listener interface {
+	Fail(err error)
+	Recover()
 }
 
 type service struct {
@@ -61,20 +73,24 @@ var (
 // connection, and whom it tells of that, is for the driver to set.
 func New(url string, c driver.Codec, opts ...nats.Option) driver.Driver {
 	return &conn{
-		url:     url,
-		codec:   c,
-		opts:    opts,
-		gone:    make(chan struct{}),
-		writing: make(chan struct{}, 1),
-		readers: map[*reader]struct{}{},
+		url:       url,
+		codec:     c,
+		opts:      opts,
+		gone:      make(chan struct{}),
+		writing:   make(chan struct{}, 1),
+		listeners: map[listener]struct{}{},
 	}
 }
 
 // Open implements [driver.Driver]. It waits for the first attempt to connect, but not for
 // one that succeeds.
+//
+// nats.go takes no ctx for that. When Open is given up it returns, but then Close waits for
+// the attempt to end. That can take as long as the [nats.Timeout] of the program, or 2
+// seconds if it sets none, and longer if there are several servers to try.
 func (c *conn) Open(ctx context.Context) error {
 	connected := make(chan error, 1)
-	c.connecting.Go(func() { connected <- c.connect() }) // which takes no ctx
+	c.connecting.Go(func() { connected <- c.connect() })
 	select {
 	case err := <-connected:
 		return err
@@ -94,6 +110,7 @@ func (c *conn) connect() (err error) {
 	for _, s := range c.services {
 		_, err := c.nc.QueueSubscribe(s.subject, "servers", func(m *nats.Msg) { c.handle(s, m) })
 		errs = append(errs, err)
+		c.join(s)
 	}
 	if c.calling {
 		c.inbox = c.nc.NewInbox() + "." // of this run, so that no answer to an earlier one arrives
@@ -140,38 +157,81 @@ func (c *conn) Close() error {
 	return nil
 }
 
+// link is a connection, from when nats.go says that there is one until it says that there is
+// none.
+type link struct {
+	nc      *nats.Conn
+	waiting []listener // who has yet to hear that the server knows of them
+	asking  bool       // it is being asked for those who came before
+}
+
 // apart tells whoever listens that there is no connection, and why.
 func (c *conn) apart(_ *nats.Conn, err error) {
-	err = errors.Join(nats.ErrDisconnected, err)
-	c.tell(func(l listener) { l.Fail(err) })
-}
-
-// together tells them that there is one, once the server knows what they listen to: it
-// answers a flush when it has read what was sent before that.
-func (c *conn) together(nc *nats.Conn) {
-	for nc.IsConnected() { // or it is lost again, and the next one is told of
-		if nc.FlushTimeout(time.Second) == nil {
-			c.tell(listener.Recover)
-			return
-		}
-	}
-}
-
-type listener interface {
-	Fail(err error)
-	Recover()
-}
-
-// tell calls f for everybody who listens.
-func (c *conn) tell(f func(l listener)) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	for _, s := range c.services {
-		f(s)
+	c.link, c.why = nil, errors.Join(nats.ErrDisconnected, err)
+	for l := range c.listeners {
+		l.Fail(c.why)
 	}
-	for r := range c.readers {
-		f(r)
+}
+
+// together has them all told that there is one.
+func (c *conn) together(nc *nats.Conn) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.link, c.why = &link{nc: nc, waiting: slices.Collect(maps.Keys(c.listeners))}, nil
+	c.ask()
+}
+
+// join adds l to them, once it has subscribed.
+func (c *conn) join(l listener) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.listeners[l] = struct{}{}
+	switch {
+	case !c.nc.IsConnected():
+		l.Fail(cmp.Or(c.why, nats.ErrDisconnected))
+	case c.link != nil:
+		c.link.waiting = append(c.link.waiting, l)
+		c.ask()
+	} // otherwise nats.go is about to call together
+}
+
+// ask tells those who wait that the server knows of them, once it does. It reads one thing
+// after another, so when it answers a flush it knows of whoever subscribed before that, and
+// of nobody who has since. They wait for the next one, which is for all of them: however many
+// come and go, the server is asked one thing at a time. mu is held.
+func (c *conn) ask() {
+	k := c.link
+	if k.asking || len(k.waiting) == 0 {
+		return
 	}
+	asked := k.waiting
+	k.asking, k.waiting = true, nil
+	c.working.Go(func() {
+		err := k.nc.FlushTimeout(math.MaxInt64) // or until the connection is lost
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if err != nil || c.link != k {
+			return // it is lost, and once there is another one they are all told of that
+		}
+		for _, l := range asked {
+			l.Recover()
+		}
+		k.asking = false
+		c.ask()
+	})
+}
+
+// NATS has one kind of name for everything. So the driver has requests travel on subjects
+// that begin with this, and no topic does. Otherwise a message on a topic would be a request
+// to the procedure of the same name.
+const requests = "requests."
+
+// reserved reports whether subject is one for something else than a topic: for a request, for
+// an answer, which goes to what nats.go calls an inbox, or for what NATS does itself.
+func reserved(subject string) bool {
+	return strings.HasPrefix(subject, requests) || strings.HasPrefix(subject, "_INBOX") || strings.HasPrefix(subject, "$")
 }
 
 // subject returns what NATS calls a name, or a pattern.
@@ -195,11 +255,16 @@ func topic(ep driver.Endpoint) (string, error) {
 	if ep.Retained {
 		return "", fmt.Errorf("nobody keeps the last message of a subject without JetStream: %w", errors.ErrUnsupported)
 	}
-	return subject(ep.Name)
+	s, err := subject(ep.Name)
+	if err == nil && reserved(s) {
+		err = fmt.Errorf("the name %q is for requests and answers: %w", ep.Name, errors.ErrUnsupported)
+	}
+	return s, err
 }
 
 func (c *conn) message(m *nats.Msg) driver.Message {
-	return driver.Encoded{Topic: strings.ReplaceAll(m.Subject, ".", "/"), Data: m.Data, Codec: c.codec}
+	name := strings.ReplaceAll(strings.TrimPrefix(m.Subject, requests), ".", "/")
+	return driver.Encoded{Topic: name, Data: m.Data, Codec: c.codec}
 }
 
 // DeclarePublisher implements [driver.Publisher].
@@ -285,19 +350,18 @@ func (c *conn) DeclareSubscriber(ep driver.Endpoint, _ driver.Reading) (driver.R
 	}
 	return func(s driver.Sink) (stop func() error, err error) {
 		r := &reader{Sink: s}
-		sub, err := c.nc.Subscribe(subject, func(m *nats.Msg) { r.Deliver(c.message(m)) })
+		sub, err := c.nc.Subscribe(subject, func(m *nats.Msg) {
+			if !reserved(m.Subject) { // which a pattern can match as well
+				r.Deliver(c.message(m))
+			}
+		})
 		if err != nil {
 			return nil, err
 		}
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		c.readers[r] = struct{}{}
-		if !c.nc.IsConnected() {
-			r.Fail(nats.ErrDisconnected)
-		}
+		c.join(r)
 		return func() error {
 			c.mu.Lock()
-			delete(c.readers, r)
+			delete(c.listeners, r)
 			c.mu.Unlock()
 			err := sub.Unsubscribe()
 			r.stop() // which nats.go does not wait for
@@ -324,7 +388,7 @@ func (c *conn) DeclareCaller(ep driver.Endpoint) (driver.Call, error) {
 		reply, answer := c.inbox+rand.Text(), make(chan *nats.Msg, 1)
 		c.calls.Store(reply, answer)
 		defer c.calls.Delete(reply)
-		if err := c.publish(ctx, &nats.Msg{Subject: subject, Reply: reply, Data: data}); err != nil {
+		if err := c.publish(ctx, &nats.Msg{Subject: requests + subject, Reply: reply, Data: data}); err != nil {
 			return nil, err
 		}
 		select {
@@ -355,12 +419,15 @@ func (c *conn) DeclareServer(ep driver.Endpoint, h driver.Handler) error {
 	if err != nil {
 		return err
 	}
-	c.services = append(c.services, service{h, subject})
+	c.services = append(c.services, &service{h, requests + subject})
 	return nil
 }
 
 // handle has a request handled on a goroutine of its own, which Close waits for.
-func (c *conn) handle(s service, m *nats.Msg) {
+func (c *conn) handle(s *service, m *nats.Msg) {
+	if m.Reply == "" {
+		return // whoever has sent it does not ask for an answer
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.closed {

@@ -44,7 +44,6 @@ type mqtt struct {
 	// mu is held while a message is delivered, so that stopping a subscription waits for one
 	// in progress. Send and Call do without it, since a sink may come to use them.
 	mu     sync.Mutex
-	closed bool
 	down   error                 // why there is no connection, once an attempt has failed
 	asked  map[int]*subscription // what the broker was asked for on this one, by subscription.id
 	lastID int
@@ -116,9 +115,10 @@ func (d *mqtt) Close() error {
 	d.cancel()
 	<-d.conn.Done()
 	d.mu.Lock()
-	d.closed = true // which the client library does not wait for: something may still arrive
+	d.forgotten() // so that what may still arrive, as the client library says, is for nobody
 	d.mu.Unlock()
 	d.working.Wait()
+	clear(d.kept) // the program may hold on to what it has declared, and that to the driver
 	return nil
 }
 
@@ -132,17 +132,31 @@ func (d *mqtt) connected(ack *paho.Connack) {
 	d.wake()
 }
 
-// apart tells whoever listens that there is no connection, and why. The broker has
-// forgotten what it was asked for.
+// apart tells whoever listens that there is no connection, and why.
 func (d *mqtt) apart(err error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.down = err
-	clear(d.asked)
+	d.forgotten()
 	for _, s := range d.subs {
 		s.Fail(err)
 	}
 	d.tried()
+}
+
+// forgotten is for when the broker has forgotten all that it was asked for.
+func (d *mqtt) forgotten() {
+	for _, s := range d.subs {
+		d.forget(s)
+	}
+}
+
+// forget is for when the broker sends nothing more for s. What came last may no longer be
+// the last when somebody wants it again, and the broker sends that then.
+func (d *mqtt) forget(s *subscription) {
+	delete(d.asked, s.id)
+	s.confirmed = false
+	clear(s.last)
 }
 
 func (d *mqtt) wake() {
@@ -200,6 +214,13 @@ type subscription struct {
 	// them match arrives once for each, and that says for which. It changes each time the
 	// broker is asked, because what still arrives for the last time is old.
 	id int
+
+	// confirmed says that the broker sends for it, as it has said itself.
+	confirmed bool
+
+	// last has the last message of each topic, by its name, if they are retained. It is for
+	// a reader who joins others: the broker sends it only when it is asked.
+	last map[string]driver.Message
 }
 
 // listener is somebody who hears what the broker sends. It is told with mu held.
@@ -228,7 +249,7 @@ func (d *mqtt) changes() (add []*subscription, drop []string) {
 			d.asked[s.id] = s
 			add = append(add, s)
 		case !s.wanted && asked:
-			delete(d.asked, s.id)
+			d.forget(s)
 			drop = append(drop, s.options.Topic)
 		}
 	}
@@ -246,9 +267,10 @@ func (d *mqtt) ask(ctx context.Context, s *subscription) error {
 	defer d.mu.Unlock()
 	switch {
 	case err != nil:
-		delete(d.asked, s.id)
+		d.forget(s)
 		s.Fail(err)
 	case d.asked[s.id] == s: // the connection has not been lost since
+		s.confirmed = true
 		s.Recover()
 	}
 	if ack != nil {
@@ -261,7 +283,7 @@ func (d *mqtt) ask(ctx context.Context, s *subscription) error {
 func (d *mqtt) received(p paho.PublishReceived) (bool, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	if id := p.Packet.Properties.SubscriptionIdentifier; id != nil && !d.closed {
+	if id := p.Packet.Properties.SubscriptionIdentifier; id != nil {
 		if s := d.asked[*id]; s != nil {
 			s.receive(p.Packet)
 		}
@@ -270,7 +292,24 @@ func (d *mqtt) received(p paho.PublishReceived) (bool, error) {
 }
 
 func (d *mqtt) message(m *paho.Publish) driver.Message {
-	return driver.Encoded{Topic: m.Topic, Data: m.Payload, Codec: d.codec}
+	return driver.Encoded{Topic: strings.TrimPrefix(m.Topic, requests), Data: m.Payload, Codec: d.codec}
+}
+
+// MQTT has one kind of name for everything. So the driver has requests and answers travel
+// under names that begin with these, and no topic does. Otherwise a message on a topic would
+// be a request to the procedure of the same name.
+const requests, answers = "requests/", "answers/"
+
+func reserved(name string) bool {
+	return strings.HasPrefix(name, requests) || strings.HasPrefix(name, answers)
+}
+
+// asTopic is asFilter for a topic.
+func asTopic(name string) (string, error) {
+	if reserved(name) {
+		return "", fmt.Errorf("the name %q is for requests and answers: %w", name, errors.ErrUnsupported)
+	}
+	return asFilter(name)
 }
 
 // asFilter returns what MQTT calls a name, or a pattern.
@@ -292,7 +331,7 @@ func asFilter(name string) (string, error) {
 
 // DeclarePublisher implements [driver.Publisher].
 func (d *mqtt) DeclarePublisher(ep driver.Endpoint) (driver.Send, error) {
-	name, err := asFilter(ep.Name)
+	name, err := asTopic(ep.Name)
 	if err != nil {
 		return nil, err
 	}
@@ -334,7 +373,7 @@ func (d *mqtt) publish(ctx context.Context, m *paho.Publish) error {
 		switch {
 		case m.Retain:
 			return nil // if it is lost with the connection, the next one begins with it
-		case errors.Is(err, autopaho.ConnectionDownError), errors.Is(err, paho.ErrInvalidArguments):
+		case errors.Is(err, autopaho.ConnectionDownError):
 			return driver.NotSent(err)
 		}
 		return err
@@ -383,17 +422,13 @@ type topic struct {
 	d       *mqtt
 	name    string
 	readers map[*reader]struct{}
-
-	// last has the last message of each topic, by its name, if they are retained. It is for
-	// a reader who joins others: the broker sends it only when it is asked.
-	last map[string]driver.Message
 }
 
 type reader struct{ driver.Sink }
 
 func (t *topic) receive(m *paho.Publish) {
-	if !driver.Match(t.name, m.Topic) {
-		return // a/# is more than what is below a
+	if reserved(m.Topic) || !driver.Match(t.name, m.Topic) {
+		return // to MQTT, # is requests and answers as well, and a/# is also a
 	}
 	msg := t.d.message(m)
 	if t.last != nil {
@@ -419,20 +454,19 @@ func (t *topic) Recover() {
 // DeclareSubscriber implements [driver.Subscriber]. It has no use for r: a broker sends
 // whatever there is.
 func (d *mqtt) DeclareSubscriber(ep driver.Endpoint, _ driver.Reading) (driver.Receive, error) {
-	filter, err := asFilter(ep.Name)
+	filter, err := asTopic(ep.Name)
 	if err != nil {
 		return nil, err
 	}
 	t := d.topics[filter]
 	if t == nil {
 		t = &topic{d: d, name: ep.Name, readers: map[*reader]struct{}{}}
-		options := paho.SubscribeOptions{Topic: filter}
+		t.subscription = d.subscribe(t, false, paho.SubscribeOptions{Topic: filter})
 		if ep.Retained {
 			t.last = map[string]driver.Message{}
 		} else {
-			options.RetainHandling = 2 // nothing old, even if somebody has it retained
+			t.options.RetainHandling = 2 // nothing old, even if somebody has it retained
 		}
-		t.subscription = d.subscribe(t, false, options)
 		d.topics[filter] = t
 	}
 	if ep.Retained != (t.last != nil) {
@@ -442,12 +476,12 @@ func (d *mqtt) DeclareSubscriber(ep driver.Endpoint, _ driver.Reading) (driver.R
 		r := &reader{s}
 		d.mu.Lock()
 		defer d.mu.Unlock()
-		if d.asked[t.id] != t.subscription {
-			clear(t.last) // the broker sends it again, or what has followed it
-			if d.down != nil {
-				r.Fail(d.down)
-			}
-		}
+		switch {
+		case t.confirmed:
+			r.Recover()
+		case d.down != nil:
+			r.Fail(d.down)
+		} // otherwise the broker has yet to answer
 		for _, msg := range t.last {
 			r.Deliver(msg)
 		}
@@ -491,7 +525,7 @@ func (d *mqtt) DeclareCaller(ep driver.Endpoint) (driver.Call, error) {
 		return nil, err
 	}
 	if d.inbox == nil {
-		d.inbox = &inbox{name: "answers/" + rand.Text()}
+		d.inbox = &inbox{name: answers + rand.Text()}
 		d.subscribe(d.inbox, true, paho.SubscribeOptions{Topic: d.inbox.name})
 	}
 	return func(ctx context.Context, req any) (driver.Message, error) {
@@ -505,7 +539,7 @@ func (d *mqtt) DeclareCaller(ep driver.Endpoint) (driver.Call, error) {
 		id, answer := rand.Text(), make(chan *paho.Publish, 1)
 		d.inbox.calls.Store(id, answer)
 		defer d.inbox.calls.Delete(id)
-		if err := d.publish(ctx, &paho.Publish{Topic: name, Payload: data, Properties: &paho.PublishProperties{
+		if err := d.publish(ctx, &paho.Publish{Topic: requests + name, Payload: data, Properties: &paho.PublishProperties{
 			ResponseTopic: d.inbox.name, CorrelationData: []byte(id),
 		}}); err != nil {
 			return nil, err
@@ -529,6 +563,9 @@ type service struct {
 }
 
 func (s service) receive(m *paho.Publish) {
+	if m.Properties.ResponseTopic == "" {
+		return // which is how MQTT tells a request from any other message
+	}
 	s.d.working.Go(func() { s.Handle(context.Background(), s.d.message(m), s.d.answer(m)) })
 }
 
@@ -539,7 +576,7 @@ func (d *mqtt) DeclareServer(ep driver.Endpoint, h driver.Handler) error {
 		return err
 	}
 	// Shared, so that each request is for one of the programs that serve it.
-	d.subscribe(service{h, d}, true, paho.SubscribeOptions{Topic: "$share/servers/" + name})
+	d.subscribe(service{h, d}, true, paho.SubscribeOptions{Topic: "$share/servers/" + requests + name})
 	return nil
 }
 

@@ -35,7 +35,8 @@ func TestState_Get(t *testing.T) {
 			x.True(ok)
 			x.Equal(&reading{21}, v)
 
-			time.Sleep(2 * time.Second)
+			newest, _ := s.Last()
+			time.Sleep(time.Until(newest.At.Add(2 * time.Second)))
 			_, ok = s.Get()
 			x.True(ok, "it is exactly as old as it may be")
 

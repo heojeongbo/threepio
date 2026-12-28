@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"net"
 	"net/url"
-	"os"
 	"os/exec"
 	"strings"
 	"sync/atomic"
@@ -35,11 +34,13 @@ type (
 
 // broker is a kind of broker, and once it has been started, one of that kind.
 type broker struct {
-	run     []string // the image, and the command if it is not that of the image
+	image   string
+	command []string // what starts it in there
 	port    string
 	hello   string // what has it answer, unless it speaks first
 	retains bool   // keeps the last message of a topic
 	program func(b broker) driver.Driver
+	codec   driver.Codec
 	name    string        // of its container
 	address string        // of its port on this machine
 	quiet   time.Duration // after which its programs give up the connection, if not what the driver has
@@ -49,28 +50,32 @@ var programs atomic.Int32
 
 var brokers = map[string]broker{
 	"MQTT": {
-		run:     []string{"eclipse-mosquitto:2.1.4-alpine", "mosquitto", "-c", "/mosquitto-no-auth.conf"},
+		image:   "eclipse-mosquitto:2.1.4-alpine",
+		command: []string{"mosquitto", "-c", "/mosquitto-no-auth.conf"},
 		port:    "1883",
 		hello:   "\x10\x0d\x00\x04MQTT\x05\x02\x00\x05\x00\x00\x00", // a CONNECT
 		retains: true,
+		codec:   driver.JSON,
 		program: func(b broker) driver.Driver {
 			return mqttdriver.New(autopaho.ClientConfig{
 				ServerUrls:       []*url.URL{{Scheme: "mqtt", Host: b.address}},
 				KeepAlive:        uint16(b.quiet / time.Second),
 				ReconnectBackoff: autopaho.NewConstantBackoff(10 * time.Millisecond),
 				ClientConfig:     paho.ClientConfig{ClientID: fmt.Sprint("program-", programs.Add(1))},
-			}, driver.JSON)
+			}, b.codec)
 		},
 	},
 	"NATS": {
-		run:  []string{"nats:2.15.4-alpine"},
-		port: "4222",
+		image:   "nats:2.15.4-alpine",
+		command: []string{"nats-server"},
+		port:    "4222",
+		codec:   driver.JSON,
 		program: func(b broker) driver.Driver {
 			opts := []nats.Option{nats.ReconnectWait(10 * time.Millisecond), nats.ReconnectJitter(5*time.Millisecond, 0)}
 			if b.quiet > 0 {
 				opts = append(opts, nats.PingInterval(b.quiet), nats.FlusherTimeout(b.quiet))
 			}
-			return natsdriver.New(b.address, driver.JSON, opts...)
+			return natsdriver.New(b.address, b.codec, opts...)
 		},
 	},
 }
@@ -81,28 +86,15 @@ func onEach(t *testing.T, f func(t *testing.T, b broker)) {
 	for kind, b := range brokers {
 		t.Run(kind, func(t *testing.T) {
 			t.Parallel()
-			b.address = address(t)
-			b.name = docker(t, append([]string{"run", "-d", "--label", "threepio", "-p", b.address + ":" + b.port}, b.run...)...)
+			b.name = docker(t, append([]string{
+				"run", "-d", "--label", "threepio", "-p", "127.0.0.1::" + b.port, b.image,
+				"sh", "-c", `while :; do test -e /tmp/down || "$@"; sleep 0.01; done`, "sh",
+			}, b.command...)...)
 			t.Cleanup(func() { docker(t, "rm", "-f", "-v", b.name) })
+			b.address = docker(t, "port", b.name, b.port)
 			b.answers(t)
 			f(t, b)
 		})
-	}
-}
-
-var addresses atomic.Int32
-
-// address returns one for a broker. It is chosen here, and not by docker, to be the same
-// when the broker starts again. No system gives such a port to whoever connects to
-// something, as programs do all the time that have lost their broker.
-func address(t testing.TB) string {
-	t.Helper()
-	for {
-		a := fmt.Sprint("127.0.0.1:", 20_000+(16*os.Getpid()+int(addresses.Add(1)))%10_000)
-		if l, err := net.Listen("tcp", a); err == nil {
-			require.NoError(t, l.Close())
-			return a
-		}
 	}
 }
 
@@ -114,6 +106,19 @@ func docker(t testing.TB, args ...string) string {
 	out, err := cmd.Output()
 	require.NoError(t, err, "docker %s: %s", strings.Join(args, " "), &said)
 	return strings.TrimSpace(string(out))
+}
+
+// kill ends the broker, until it is started again by the function that kill returns, with
+// nothing of what it knew. The container goes on. If that ended too, docker would keep an
+// attempt to connect from meanwhile, and let the broker have it when it is back. To MQTT that
+// is the same program connecting once more, which ends its connection.
+func (b broker) kill(t testing.TB) (start func()) {
+	t.Helper()
+	docker(t, "exec", b.name, "sh", "-c", `touch /tmp/down && pkill -9 "$0"`, b.command[0])
+	return func() {
+		docker(t, "exec", b.name, "rm", "/tmp/down")
+		b.answers(t)
+	}
 }
 
 // answers waits until the broker does. That something takes a connection says little: it is
@@ -142,6 +147,18 @@ func (b broker) node(t testing.TB, declare func(n *threepio.Node)) {
 	require.NoError(t, n.Open(t.Context()))
 }
 
+// next returns the message that arrives next, which has to be soon.
+func next(t *testing.T, sub *threepio.Subscription[reading]) threepio.Message[reading] {
+	t.Helper()
+	select {
+	case m := <-sub.C:
+		return m
+	case <-time.After(10 * time.Second):
+		require.Fail(t, "nothing arrives")
+		return threepio.Message[reading]{}
+	}
+}
+
 func TestDriver(t *testing.T) {
 	onEach(t, func(t *testing.T, b broker) {
 		s := drivertest.Suite[reading, request, response]{
@@ -154,15 +171,8 @@ func TestDriver(t *testing.T) {
 			Procedure: driver.Endpoint{Name: "greenhouse/valve/set"},
 			Request:   func(i int) *request { return &request{i} },
 			Response:  func(req *request) *response { return &response{req.N * 2} },
-			// It is started again with nothing of what it knew.
-			Interrupt: func(t testing.TB, _, _ driver.Driver) (mend func()) {
-				docker(t, "kill", b.name)
-				return func() {
-					docker(t, "start", b.name)
-					b.answers(t)
-				}
-			},
-			Settle: 60 * time.Millisecond,
+			Interrupt: func(t testing.TB, _, _ driver.Driver) (mend func()) { return b.kill(t) },
+			Settle:    60 * time.Millisecond,
 		}
 		if b.retains {
 			s.Retained = driver.Endpoint{Name: "greenhouse/door", Retained: true}
@@ -303,10 +313,14 @@ func TestDetails(t *testing.T) {
 			}
 			topic := threepio.Topic[reading]{Name: "greenhouse/humidity"}
 			var retained, plain *threepio.Publisher[reading]
+			var kept *threepio.State[reading]
 			b.node(t, func(n *threepio.Node) {
-				retained = threepio.NewPublisher(n, threepio.Topic[reading]{Name: topic.Name, Retained: true})
+				topic := threepio.Topic[reading]{Name: topic.Name, Retained: true}
+				retained = threepio.NewPublisher(n, topic)
+				kept = threepio.NewState(n, topic, threepio.NeverStale)
 			})
 			require.NoError(t, retained.Send(t.Context(), &reading{-1}))
+			require.Eventually(t, func() bool { _, ok := kept.Get(); return ok }, 10*time.Second, time.Millisecond)
 			var stream *threepio.Stream[reading]
 			b.node(t, func(n *threepio.Node) {
 				plain = threepio.NewPublisher(n, topic)
@@ -339,12 +353,42 @@ func TestDetails(t *testing.T) {
 				return len(sub.C) > 0
 			}, 10*time.Second, 10*time.Millisecond)
 			require.NoError(t, greenhouse.Send(t.Context(), &reading{1}))
-			require.NoError(t, door.Send(t.Context(), &reading{1}))
-			for m := range sub.C {
+			require.NoError(t, door.Send(t.Context(), &reading{2}))
+			for m := next(t, sub); m.Value.N != 2; m = next(t, sub) {
 				require.Equal(t, "greenhouse/door", m.Name)
-				if m.Value.N == 1 {
-					break
-				}
+			}
+		})
+
+		// To a broker, requests and answers are messages like any other. And whoever reads all
+		// there is might be somebody who serves a procedure, so it does not say that nobody does.
+		t.Run("a pattern of all topics is neither requests nor answers", func(t *testing.T) {
+			valve := threepio.Procedure[reading, reading]{Name: "greenhouse/valve"}
+			var asks, asksNobody *threepio.Client[reading, reading]
+			var door *threepio.Publisher[reading]
+			var everything *threepio.Stream[reading]
+			b.node(t, func(n *threepio.Node) {
+				threepio.Handle(n, valve, func(_ context.Context, r *reading) (*reading, error) { return r, nil })
+				everything = threepio.NewStream(n, threepio.Topic[reading]{Name: "{all...}"})
+			})
+			b.node(t, func(n *threepio.Node) {
+				asks = threepio.NewClient(n, valve, 10*time.Second)
+				asksNobody = threepio.NewClient(n, threepio.Procedure[reading, reading]{Name: "greenhouse/roof"}, 500*time.Millisecond)
+				door = threepio.NewPublisher(n, threepio.Topic[reading]{Name: "greenhouse/door"})
+			})
+			sub, err := everything.Subscribe(100)
+			require.NoError(t, err)
+			defer sub.Close()
+			require.Eventually(t, func() bool { // until the broker knows of the subscription
+				require.NoError(t, door.Send(t.Context(), &reading{}))
+				return len(sub.C) > 0
+			}, 10*time.Second, 10*time.Millisecond)
+			_, err = asks.Call(t.Context(), &reading{1})
+			require.NoError(t, err)
+			_, err = asksNobody.Call(t.Context(), &reading{1})
+			require.ErrorIs(t, err, threepio.ErrNoAnswer)
+			require.NoError(t, door.Send(t.Context(), &reading{2}))
+			for m := next(t, sub); m.Value.N != 2; m = next(t, sub) {
+				require.Equal(t, "greenhouse/door", m.Name)
 			}
 		})
 
@@ -368,7 +412,35 @@ func TestDetails(t *testing.T) {
 			require.ErrorIs(t, err, threepio.ErrNotSent)
 			_, err = answers.Call(t.Context(), &reading{})
 			require.ErrorIs(t, err, threepio.ErrRefused)
+			require.ErrorContains(t, err, "unsupported type")
 			require.ErrorContains(t, <-said, "encode the response")
+		})
+
+		// Which is what an answer with nothing set is in some encodings. A NATS server says that
+		// nobody serves the procedure with a message of no bytes as well.
+		t.Run("a refusal says why, and an answer of no bytes is one", func(t *testing.T) {
+			b := b
+			b.codec = nothing{}
+			valve, roof := threepio.Procedure[reading, reading]{Name: "greenhouse/valve"}, threepio.Procedure[reading, reading]{Name: "greenhouse/roof"}
+			var asks, asksRoof *threepio.Client[reading, reading]
+			b.node(t, func(n *threepio.Node) {
+				threepio.Handle(n, valve, func(_ context.Context, r *reading) (*reading, error) { return r, nil })
+				threepio.Handle(n, roof, func(context.Context, *reading) (*reading, error) { return nil, errors.New("it is storming") })
+			})
+			b.node(t, func(n *threepio.Node) {
+				asks, asksRoof = threepio.NewClient(n, valve, 10*time.Second), threepio.NewClient(n, roof, 10*time.Second)
+			})
+			_, err := asks.Call(t.Context(), &reading{})
+			require.NoError(t, err)
+			_, err = asksRoof.Call(t.Context(), &reading{})
+			require.ErrorIs(t, err, threepio.ErrRefused)
+			require.ErrorContains(t, err, "it is storming")
 		})
 	})
 }
+
+// nothing is a codec for which every message is no bytes at all.
+type nothing struct{}
+
+func (nothing) Marshal(any) ([]byte, error) { return nil, nil }
+func (nothing) Unmarshal([]byte, any) error { return nil }

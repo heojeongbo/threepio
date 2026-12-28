@@ -251,7 +251,9 @@ sequenceDiagram
 If the node is still opening, that is given up and waited for before anything else, with
 what it has to tell the hooks. The same goes for an endpoint that was declared too late,
 which the hooks are being told of. So none of them is called once `Close` has returned,
-and a program can put away what they write to.
+and a program can put away what they write to. What it declares after `Close` has begun is
+the exception: the hook is told of that where it is declared, and `Close` does not wait
+for it.
 
 A handler that takes no notice of its context holds this up for as long as it likes.
 `Close` has no limit of its own, because there is nothing safe to do once it has
@@ -332,6 +334,7 @@ Each has a test here, or a check in `drivertest` that every driver runs:
 
 | What holds | is up to | and checked by |
 |---|---|---|
+| no message is taken for a request, whatever the topic is called | the driver | [a topic and a procedure of the same name are kept apart](../drivertest/drivertest.go) |
 | what cannot be used is in the error of `Open` | the driver, which refuses it, and `Node`, which collects | [`TestNode_Open`](../node_test.go), [a retained topic is refused](../drivertest/drivertest.go), [a pattern is refused](../drivertest/drivertest.go) |
 | an `Open` that is given up begins nothing more, and leaves nothing open | `Node`, which looks at the context before every step and after the last, `Mux` before every driver, and a driver while it waits | [`TestNode_Open`](../node_test.go), [`TestMux`](../mux_test.go) |
 | messages come in order, and one at a time | the driver | [messages arrive in the order they were sent](../drivertest/drivertest.go), [a sink is called by one goroutine at a time](../drivertest/drivertest.go) |
@@ -345,7 +348,7 @@ Each has a test here, or a check in `drivertest` that every driver runs:
 | no request is handled twice, or late | the driver. The package never sends one again | [a request is handled once at most, and never late](../drivertest/drivertest.go), [a request nobody takes is not kept for later](../drivertest/drivertest.go) |
 | a subscription outlives a connection | the driver | [a lost connection ends no subscription and delays no message](../drivertest/drivertest.go) |
 | so does the last message of a retained topic | the driver | [a retained topic keeps its last message through a lost connection](../drivertest/drivertest.go) |
-| a program hears that something fails, and that it is over, once each | the driver, which says so, and `endpoint`, which passes it on | [a driver that says that the connection is lost also says when it is back](../drivertest/drivertest.go), [`TestHooks`](../stream_test.go), [`TestHandle_Hooks`](../server_test.go) |
+| a program hears that something fails, and that it is over, once each | the driver, which says so, and `endpoint`, which passes it on | [a driver that says that the connection is lost also says when it is back](../drivertest/drivertest.go), [a subscription that starts later is told whether there is a connection](../drivertest/drivertest.go), [`TestHooks`](../stream_test.go), [`TestHandle_Hooks`](../server_test.go) |
 | nothing is lost by `Close`, and nothing runs after it, hooks included | the driver, and `Node`, which waits | [what Send has taken arrives although the driver closes](../drivertest/drivertest.go), [what was answered arrives although the driver closes](../drivertest/drivertest.go), [`TestNode_Close`](../node_test.go) |
 
 The checks are tested as well: for each there is a driver that is broken on purpose,
@@ -363,7 +366,7 @@ how old a message was by the time it arrived.
 | whether an endpoint can be used, and why not | `Err` on what was declared, and `Hooks.Unavailable` |
 | that something fails that nobody waits for, and that it is over | `Hooks.Failing`, `Hooks.Recovered` |
 | how old the newest message is | `State.Last`, whose `Message.At` says when it arrived |
-| how much a reader has missed | `Subscription.Dropped` |
+| how many messages a reader was too slow for | `Subscription.Dropped`. How many never arrived, only a number in the messages can tell |
 | how many messages there are, how long a call takes, or what is in them | [a layer](DRIVERS.md#a-layer-in-front-of-a-driver) in front of the driver, which sees every one |
 | how the connection is doing | the driver itself, which `main` has made |
 

@@ -65,6 +65,19 @@ func TestMux(t *testing.T) {
 			"first greenhouse/valve/set",
 		}, used.all())
 	})
+	t.Run("what the one it belongs to cannot do is refused, as without the other", func(t *testing.T) {
+		x := require.New(t)
+		able := memory.NewNetwork(driver.JSON).Driver()
+		only := struct{ driver.Driver }{memory.NewNetwork(driver.JSON).Driver()} // opens and closes
+		d := threepio.Mux(able, threepio.Route{Match: isValve, Driver: only})
+		valve := threepio.Topic[position]{Name: "greenhouse/valve/position"}
+		n := newNode(t, d)
+		x.ErrorIs(threepio.NewPublisher(n, valve).Err(), errors.ErrUnsupported)
+		x.ErrorIs(threepio.NewStream(n, valve).Err(), errors.ErrUnsupported)
+		x.ErrorIs(threepio.NewClient(n, setValve, time.Second).Err(), errors.ErrUnsupported)
+		threepio.Handle(n, setValve, set)
+		x.ErrorContains(n.Open(t.Context()), `serve "greenhouse/valve/set": `)
+	})
 	t.Run("what fails on one transport is not tried on another", func(t *testing.T) {
 		x := require.New(t)
 		other := memory.NewNetwork(driver.JSON)
@@ -119,14 +132,18 @@ func TestMux(t *testing.T) {
 			return next(context.WithoutCancel(ctx))
 		}}
 		net := memory.NewNetwork(driver.JSON)
-		n := newNode(t, threepio.Mux(slow.On(net.Driver()), threepio.Route{Match: isValve, Driver: slow.On(net.Driver())}))
-		x.ErrorIs(n.Open(ctx), context.Canceled)
+		d := threepio.Mux(slow.On(net.Driver()), threepio.Route{Match: isValve, Driver: slow.On(net.Driver())})
+		x.ErrorIs(d.Open(ctx), context.Canceled)
 		x.Equal(1, opened)
+		x.NoError(d.Close())
 	})
 	t.Run("if one does not open none stays open", func(t *testing.T) {
 		x := require.New(t)
 		var l log
-		x.ErrorIs(newNode(t, life(&l, errFault, nil)).Open(t.Context()), errFault)
+		errClose := errors.New("close")
+		err := newNode(t, life(&l, errFault, errClose)).Open(t.Context())
+		x.ErrorIs(err, errFault)
+		x.ErrorIs(err, errClose, "what goes wrong then is said too")
 		x.Equal([]string{"open first", "close second", "close first"}, l.all())
 	})
 }

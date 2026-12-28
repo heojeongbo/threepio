@@ -1,7 +1,9 @@
 package threepio_test
 
 import (
+	"context"
 	"fmt"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -11,6 +13,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/heojeongbo/threepio"
+	"github.com/heojeongbo/threepio/driver"
+	"github.com/heojeongbo/threepio/memory"
 )
 
 // TestNode_EverythingAtOnce has everything go on at the same time while a node
@@ -63,6 +67,50 @@ func TestNode_EverythingAtOnce(t *testing.T) {
 		over.Store(true)
 		working.Wait()
 	})
+}
+
+// TestNode_ClosesMeanwhile has one thing happen just as a node closes, again and again. It
+// gets done, or hears that the node is closed. The race detector watches what the two share.
+func TestNode_ClosesMeanwhile(t *testing.T) {
+	for name, meanwhile := range map[string]func(x *require.Assertions, n *threepio.Node) (f func() error){
+		"it opens": func(_ *require.Assertions, n *threepio.Node) func() error {
+			threepio.NewState(n, temperature, time.Second)
+			return func() error { return n.Open(context.Background()) }
+		},
+		"somebody starts to read": func(x *require.Assertions, n *threepio.Node) func() error {
+			s := threepio.NewStream(n, temperature)
+			x.NoError(n.Open(context.Background()))
+			return func() error { _, err := s.Subscribe(1); return err }
+		},
+		"the last who reads leaves": func(x *require.Assertions, n *threepio.Node) func() error {
+			s := threepio.NewStream(n, temperature)
+			x.NoError(n.Open(context.Background()))
+			sub, err := s.Subscribe(1)
+			x.NoError(err)
+			return sub.Close
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			x := require.New(t)
+			for i := range 100 {
+				n := threepio.New(memory.NewNetwork(driver.JSON).Driver())
+				f := meanwhile(x, n)
+				began, done := make(chan struct{}), make(chan error, 1)
+				go func() {
+					close(began)
+					done <- f()
+				}()
+				<-began
+				for range i { // a little later each time
+					runtime.Gosched()
+				}
+				x.NoError(n.Close())
+				if err := <-done; err != nil {
+					x.ErrorIs(err, threepio.ErrClosed)
+				}
+			}
+		})
+	}
 }
 
 // TestNode_DeclareAtOnce has several goroutines put one program together.

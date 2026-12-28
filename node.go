@@ -113,7 +113,8 @@ func (p phase) usable() error {
 // said of one endpoint is said in the order in which it happened.
 //
 // Close waits for those that are being called. Once it has returned there are no more,
-// but for what the program declares after that, which is said where it is done.
+// unless the program declares something after Close has begun: Unavailable is told of
+// that where it is declared, and nobody waits for it.
 //
 // A topic that a pattern has found counts as an endpoint of its own when its messages
 // cannot be decoded, so what is wrong with one is not said of the others.

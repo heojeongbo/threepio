@@ -111,13 +111,18 @@ func TestStream_Subscribe(t *testing.T) {
 	})
 	t.Run("a transport that cannot start may the next time", func(t *testing.T) {
 		x := require.New(t)
-		fault := errFault
+		fault, received := errFault, false
 		n := newFaulty(t, faulty.Driver{OnReceive: func(next driver.Receive) driver.Receive {
 			return func(s driver.Sink) (func() error, error) {
 				if fault != nil {
 					return nil, fault
 				}
-				return next(s)
+				stop, err := next(s)
+				received = true
+				return func() error {
+					received = false
+					return stop()
+				}, err
 			}
 		}})
 		s := threepio.NewStream(n, temperature)
@@ -129,8 +134,11 @@ func TestStream_Subscribe(t *testing.T) {
 		x.NoError(s.Err(), "it is not given up")
 
 		fault = nil
-		_, err = s.Subscribe(1)
+		sub, err := s.Subscribe(1)
 		x.NoError(err)
+		x.True(received)
+		x.NoError(sub.Close())
+		x.False(received, "whoever could not subscribe is not still reading it")
 	})
 	t.Run("what arrived before it could not is not kept for that", func(t *testing.T) {
 		x := require.New(t)
@@ -306,6 +314,23 @@ func TestEvery(t *testing.T) {
 			x.Equal([]position{{Open: true}}, queued(late))
 		})
 	})
+	t.Run("what waits is not lost because somebody else has left", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			x := require.New(t)
+			a, b := newPair(t)
+			p := threepio.NewPublisher(a, temperature)
+			s := threepio.NewStream(b, temperature, threepio.Every(time.Second))
+			open(t, a, b)
+			stays, err := s.Subscribe(10)
+			x.NoError(err)
+			leaves, err := s.Subscribe(10)
+			x.NoError(err)
+			send(t, p, reading{1})
+			send(t, p, reading{2})
+			x.NoError(leaves.Close())
+			x.Equal([]reading{{1}, {2}}, later(stays, time.Second))
+		})
+	})
 	t.Run("what waits is forgotten when nobody reads any more", func(t *testing.T) {
 		type subscribe = func(buffer int) (*threepio.Subscription[reading], error)
 		for name, declare := range map[string]func(n *threepio.Node) subscribe{
@@ -335,6 +360,24 @@ func TestEvery(t *testing.T) {
 					x.Equal([]reading{{3}}, queued(sub), "nobody has read one just now")
 					x.Empty(later(sub, time.Minute))
 				})
+			})
+		}
+	})
+	t.Run("its turn may come just as the node closes", func(t *testing.T) {
+		for range 20 { // the race detector watches what the two share
+			synctest.Test(t, func(t *testing.T) {
+				x := require.New(t)
+				a, b := newPair(t)
+				p := threepio.NewPublisher(a, temperature)
+				s := threepio.NewStream(b, temperature, threepio.Every(time.Second))
+				open(t, a, b)
+				sub, err := s.Subscribe(10)
+				x.NoError(err)
+				send(t, p, reading{1})
+				send(t, p, reading{2})
+				time.Sleep(time.Second / 2) // which is when it comes
+				x.NoError(b.Close())
+				x.Subset([]reading{{1}, {2}}, queued(sub))
 			})
 		}
 	})

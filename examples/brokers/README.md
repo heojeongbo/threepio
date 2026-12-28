@@ -23,7 +23,10 @@ go test -race ./mqttdriver ./natsdriver  # does not
 [`TestDriver`](brokers_test.go) runs package `drivertest`. It loses the connection by killing
 the broker, and starts that again with nothing of what it knew.
 [`TestStandstill`](brokers_test.go) and [`TestShortStandstill`](brokers_test.go) pause it,
-which is a network that takes nothing any more without anybody being told. CI runs all of this.
+which is a network that takes nothing any more without anybody being told.
+[`TestRecover`](recover_test.go) has thousands of subscriptions come and go while the
+connection is lost again and again, and holds the driver to what it says to each of them. CI
+runs all of this.
 
 Each broker has a container of its own, on a free port of 127.0.0.1. If a run is broken off
 they stay, and `docker rm -f $(docker ps -aq --filter label=threepio)` removes them.
@@ -35,16 +38,22 @@ they stay, and `docker rm -f $(docker ps -aq --filter label=threepio)` removes t
 | The topic `house/door` | the topic `house/door`, at QoS 0 | the subject `house.door` |
 | The patterns `house/{name}` and `house/{rest...}` | `house/+` and `house/#` | `house.*` and `house.>` |
 | `Retained` | a retained message, which the driver sends again on every connection | refused |
-| A procedure | a topic, with a response topic and correlation data, read by a shared subscription | a subject, with a reply subject, read by a queue group |
+| The procedure `house/valve` | the topic `requests/house/valve`, read by a shared subscription. A request has a response topic, which begins with `answers/`, and correlation data | the subject `requests.house.valve`, read by a queue group. A request has a reply subject, which begins with `_INBOX` |
 | An error of the handler | an answer that has it as text, with the user property `outcome: refused` | an answer that has it as text, with the header `Outcome: refused` |
-| A procedure nobody serves | `ErrNoAnswer`, once the caller gives up | `ErrNotSent`, at once |
+| A procedure nobody serves | `ErrNoAnswer`, once the caller gives up | `ErrNotSent`, at once, unless [somebody reads everything](#limits) |
 | Names that are refused | with a `+`, a `#` or a NUL, not in UTF-8, or beginning with `$` | with a `.`, a `*`, a `>` or a space, with an empty part, or beginning with `$` |
+| and for a topic | beginning with `requests/` or `answers/` | beginning with `requests/` or `_INBOX` |
 
 ## What it took
 
 Most of what these drivers do is there because of what a client library or a broker does by
 itself:
 
+- **It has one kind of name.** A topic and a procedure that are both called `house/valve`
+  would be one, and whatever is published on the topic an order to whoever serves the
+  procedure. So requests and answers travel under names that no topic can have, and what
+  does not say where its answer goes is no request. It also lets a broker allow somebody
+  the one and not the other.
 - **It keeps what is sent without a connection.** nats.go has 8 MB for that, and sends it
   when the caller has long given up. The driver sets that to nothing. MQTT keeps messages
   from QoS 1 on, so everything is sent at QoS 0.
@@ -59,7 +68,11 @@ itself:
   a message is.
 - **It is connected before it is subscribed.** What somebody sends in between is lost. So
   `Recover` waits for the broker to confirm the subscriptions, and over NATS for the answer to
-  a flush.
+  a flush. That goes for each one that starts later as well, and one that starts while the
+  server is being asked waits for the next answer. However many come and go, there is one
+  question at a time.
+- **It sends a retained message to a subscription once.** So the driver keeps the last one of
+  each topic for whoever else in the program comes to read it, for as long as anybody does.
 - **It says that a request has failed that somebody may be at.** That is what nats.go means
   by `ErrDisconnected`. It is not `ErrNotSent`, so the driver pairs requests and answers by
   itself, and one that was on its way when the connection was lost ends as `ErrNoAnswer`.
@@ -68,17 +81,35 @@ itself:
 
 ## Limits
 
-- Topics and procedures share the names of the broker, so the pattern `{all...}` receives
-  requests and answers too.
+- The pattern `{all...}` receives neither requests nor answers, but the broker sends them all
+  the same, and the driver drops them. With a `nats.CustomInboxPrefix` that does not begin
+  with `_INBOX`, it takes the answers for messages.
+- As long as anybody reads `{all...}`, a NATS server has somebody to send each request to, and
+  does not say that nobody serves the procedure. Then such a call ends as it does over MQTT,
+  with `ErrNoAnswer` once the caller gives up. Nobody knows more: the request was sent.
+- In a cluster of NATS servers, the one that a program is connected to confirms a
+  subscription. The others hear of it a moment later, and what is sent to one of them before
+  that is lost.
+- A program that takes longer to decode the messages of a topic than they take to come falls
+  behind, and is not told. The rest waits: over NATS in the client library, which has 64 MB
+  for each subscription and after that drops the newest and tells its `nats.ErrorHandler`,
+  and over MQTT on the network and at the broker. With 1000 messages a second that took 2
+  milliseconds each, a state was 26 seconds behind after 51, and took what it had for new.
 - An MQTT broker need not know shared subscriptions and subscription identifiers, and these
   drivers need both. It may also send a message once for all the subscriptions of a program
   that it matches, where Mosquitto sends one for each. The client library keeps one of the
   identifiers then, so if the program reads the topic by name and by pattern, one of the two
   hears nothing.
+- An `Open` over NATS that is given up still waits for the attempt to connect that is under
+  way, since nats.go takes no context for it. That can take as long as the `nats.Timeout` of
+  the program, or 2 seconds if it sets none, and longer if there are several servers to try.
 - A network that stands still is noticed after about 10 seconds over MQTT, which is twice the
   `KeepAlive`, and after about 6 over NATS, which is up to the `PingInterval` and the
   `FlusherTimeout`. A program can set all of these. If a message is stuck on its way, `Close`
   can take as long.
+- Mosquitto holds a small packet back until the one before it has been acknowledged, which can
+  take 40 milliseconds. One call at a time took 0.8 milliseconds, and two at once took 42 each.
+  With `set_tcp_nodelay true` in its configuration they took 0.7.
 - MQTT takes a retained message of no bytes for the wish to have none kept, so one is refused.
   One that is larger than the broker takes is refused as well. If it is sent before the first
   connection nobody knows that yet, and the driver drops it when it does.

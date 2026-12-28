@@ -35,6 +35,10 @@ type State[T any] struct {
 // often the topic is published, so there is no default, and leaving it out is
 // refused. It counts from when the message arrived, by this program's clock.
 //
+// Messages are decoded one after another as they arrive. If that takes longer than the
+// next one takes to come, they wait where this package does not see them, more and more
+// of them, and the newest that has arrived is ever older than it seems.
+//
 // [NeverStale] is for a topic published on change, and the only choice for a
 // retained one. Its last message may have been sent long before it arrives, and
 // only the message itself could say when.

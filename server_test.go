@@ -63,6 +63,38 @@ func TestHandle(t *testing.T) {
 		x.ErrorContains(err, "decode the request")
 		x.Len(said.all(), 5)
 	})
+	t.Run("it hears both in the order in which they happened", func(t *testing.T) {
+		x := require.New(t)
+		var said log
+		a, b := newPair(t)
+		hearing, heard := make(chan struct{}), make(chan struct{})
+		b.Hooks.Failing = said.add
+		b.Hooks.Recovered = func(ep threepio.Endpoint) {
+			close(hearing)
+			<-heard
+			said.recovered(ep)
+		}
+		c := threepio.NewClient(a, setValve, time.Minute)
+		threepio.Handle(b, setValve, func(ctx context.Context, req *valveRequest) (*valveResponse, error) {
+			if req.Percent < 0 {
+				return nil, errFault
+			}
+			return set(ctx, req)
+		})
+		open(t, a, b)
+		call := func(percent int) { _, _ = c.Call(t.Context(), &valveRequest{percent}) }
+
+		call(-1)
+		var calling sync.WaitGroup
+		calling.Go(func() { call(1) })
+		<-hearing
+		calling.Go(func() { call(-1) })
+		time.Sleep(10 * time.Millisecond) // for it to fail while the program still hears of the one before
+		close(heard)
+		calling.Wait()
+		const refused = `threepio: serve "greenhouse/valve/set": fault`
+		x.Equal([]string{refused, "greenhouse/valve/set works again", refused}, said.all())
+	})
 	t.Run("a request that arrives while the node opens waits for that", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			x := require.New(t)
@@ -147,6 +179,20 @@ func TestHandle(t *testing.T) {
 			x.ErrorIs(left, context.Canceled)
 			x.Empty(failing.all(), "it was told to end")
 		})
+	})
+	t.Run("it ends when the handler returns as well", func(t *testing.T) {
+		x := require.New(t)
+		a, b := newPair(t)
+		c := threepio.NewClient(a, setValve, time.Second)
+		var its context.Context
+		threepio.Handle(b, setValve, func(ctx context.Context, req *valveRequest) (*valveResponse, error) {
+			its = ctx // for something that is still at it, say
+			return set(ctx, req)
+		})
+		open(t, a, b)
+		_, err := c.Call(t.Context(), &valveRequest{30})
+		x.NoError(err)
+		x.ErrorIs(its.Err(), context.Canceled)
 	})
 	t.Run("another node it uses is not the one that closed", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
@@ -278,19 +324,21 @@ func TestHandle_Answer(t *testing.T) {
 		})
 	})
 	t.Run("the program hears of one that does not get out", func(t *testing.T) {
-		x := require.New(t)
-		var failing log
-		c, b := serving(t, answering(func(ctx context.Context, answer func(ctx context.Context) error) error {
-			return errors.Join(errFault, answer(ctx))
-		}))
-		b.Hooks.Failing = failing.add
-		threepio.Handle(b, setValve, set)
-		open(t, b)
+		synctest.Test(t, func(t *testing.T) {
+			x := require.New(t)
+			var failing log
+			c, b := serving(t, answering(func(ctx context.Context, answer func(ctx context.Context) error) error {
+				return errors.Join(errFault, answer(ctx))
+			}))
+			b.Hooks.Failing = failing.add
+			threepio.Handle(b, setValve, set)
+			open(t, b)
 
-		_, err := c.Call(t.Context(), &valveRequest{30})
-		x.NoError(err)
-		x.NoError(b.Close())
-		x.Equal([]string{`threepio: serve "greenhouse/valve/set": answer: fault`}, failing.all())
+			_, err := c.Call(t.Context(), &valveRequest{30})
+			x.NoError(err)
+			synctest.Wait() // the caller has its answer before the driver says what is wrong
+			x.Equal([]string{`threepio: serve "greenhouse/valve/set": answer: fault`}, failing.all())
+		})
 	})
 	t.Run("the driver's context brings something along and ends nothing", func(t *testing.T) {
 		type trace struct{}
@@ -367,6 +415,20 @@ func TestHandle_Hooks(t *testing.T) {
 			x.NoError(err)
 			synctest.Wait()
 			x.Equal([]string{failing, again}, said.all())
+		})
+	})
+	t.Run("several at once say it once", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			c, h, said := serving(t, func(ctx context.Context, req *valveRequest) (*valveResponse, error) {
+				time.Sleep(time.Second) // by then all of them have come
+				return set(ctx, req)
+			})
+			h.Fail(errFault)
+			for range 10 {
+				go func() { _, _ = c.Call(t.Context(), &valveRequest{30}) }()
+			}
+			time.Sleep(time.Minute)
+			require.Equal(t, []string{failing, again}, said.all())
 		})
 	})
 	t.Run("one from before does not", func(t *testing.T) {

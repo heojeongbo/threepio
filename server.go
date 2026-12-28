@@ -20,9 +20,9 @@ var (
 // one that cannot be served is in the error of Open. After Open there is no such
 // error to come, and Handle panics.
 //
-// fn may be called while another call of it runs, and ctx ends when the node
-// closes, which then waits for fn to return and for its answer to leave. It may
-// use the node.
+// fn may be called while another call of it runs, and ctx ends when it returns, and
+// when the node closes, which then waits for fn to return and for its answer to
+// leave. It may use the node.
 //
 // An error says that there is no answer. A transport that can tells the caller
 // so, and on one that cannot the caller waits until it gives up, so a refusal

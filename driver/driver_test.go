@@ -58,6 +58,7 @@ func TestMatch(t *testing.T) {
 		{"room/{rest...}", "room/", false},
 		{"room/{rest...}", "room", false},
 		{"room/{rest...}", "hall/3", false},
+		{"room/{rest...}/light", "room/3/heater", false},
 	} {
 		t.Run(c.pattern+" and "+c.name, func(t *testing.T) {
 			require.Equal(t, c.want, driver.Match(c.pattern, c.name))
@@ -114,19 +115,27 @@ func (bus) DeclareCaller(driver.Endpoint) (driver.Call, error) {
 
 func (bus) DeclareServer(driver.Endpoint, driver.Handler) error { return nil }
 
-// readOnly is a layer that takes sending away and says nothing about the rest.
+// mute is a layer that takes sending away and says nothing about the rest.
+type mute struct{ driver.Driver }
+
+var errMute = errors.New("not to be heard")
+
+func (l mute) Next() driver.Driver { return l.Driver }
+
+func (mute) DeclarePublisher(driver.Endpoint) (driver.Send, error) { return nil, errMute }
+
+// readOnly lets a program receive, and nothing else. It has no Next, so whatever else is
+// behind it is refused, and so will be what package driver has yet to get.
 type readOnly struct{ driver.Driver }
 
-var errReadOnly = errors.New("read only")
-
-func (l readOnly) Next() driver.Driver { return l.Driver }
-
-func (readOnly) DeclarePublisher(driver.Endpoint) (driver.Send, error) { return nil, errReadOnly }
+func (l readOnly) DeclareSubscriber(ep driver.Endpoint, r driver.Reading) (driver.Receive, error) {
+	return driver.DeclareSubscriber(l.Driver, ep, r)
+}
 
 func TestFind(t *testing.T) {
 	t.Run("an operation is found behind a layer that says nothing about it", func(t *testing.T) {
 		x := require.New(t)
-		d := readOnly{readOnly{bus{}}}
+		d := mute{mute{bus{}}}
 
 		_, ok := any(d).(driver.Caller)
 		x.False(ok, "the layer itself does not call")
@@ -137,11 +146,11 @@ func TestFind(t *testing.T) {
 	})
 	t.Run("a layer that has something to say about it comes first", func(t *testing.T) {
 		x := require.New(t)
-		_, err := driver.DeclarePublisher(readOnly{bus{}}, driver.Endpoint{})
-		x.ErrorIs(err, errReadOnly)
+		_, err := driver.DeclarePublisher(mute{bus{}}, driver.Endpoint{})
+		x.ErrorIs(err, errMute)
 	})
 	t.Run("what nobody behind it does is not found", func(t *testing.T) {
-		_, ok := driver.Find[driver.Caller](readOnly{line{}})
+		_, ok := driver.Find[driver.Caller](mute{line{}})
 		require.False(t, ok)
 	})
 }
@@ -170,6 +179,13 @@ func TestDeclare(t *testing.T) {
 			err := f(line{})
 			x.ErrorIs(err, errors.ErrUnsupported)
 			x.ErrorContains(err, "the transport does not "+op)
+
+			// What says nothing of what is behind it lets through what it has itself.
+			if err := f(readOnly{bus{}}); op == "subscribe" {
+				x.NoError(err)
+			} else {
+				x.ErrorIs(err, errors.ErrUnsupported)
+			}
 		})
 	}
 }

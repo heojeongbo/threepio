@@ -195,9 +195,9 @@ v0, and once there is a v1 it takes a v2.
   other endpoint. A topic that has moved to another is not found by a pattern that has
   not, so let what one pattern reads move together, or read each part with a pattern of
   its own.
-- **A layer that forbids something forbids what it knows of.** It has to implement every
-  operation that would do it, and one that is added to the package later goes past it.
-  A layer that is there for safety has to be looked at again then.
+- **A layer forbids what it knows of.** What is added to the package later goes past it.
+  One that is there for safety is [written the other way round](DRIVERS.md#a-layer-in-front-of-a-driver),
+  and lets through what it knows of.
 - **Acknowledged messages, work queues and streaming calls** are
   [left out](../README.md#what-it-leaves-out) on purpose. If one ever comes, it
   comes as an operation of its own, and changes nothing about those there are.

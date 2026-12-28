@@ -62,7 +62,7 @@ func (radio) SignalStrength() int { return 80 }
 func ExampleFind() {
 	type signaller interface{ SignalStrength() int }
 
-	for _, d := range []driver.Driver{readOnly{radio{}}, readOnly{line{}}} {
+	for _, d := range []driver.Driver{mute{radio{}}, mute{line{}}} {
 		if r, ok := driver.Find[signaller](d); ok {
 			fmt.Printf("the signal is at %d%%\n", r.SignalStrength())
 		} else {

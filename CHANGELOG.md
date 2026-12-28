@@ -1,5 +1,49 @@
 # Changelog
 
+## v0.4.0 — 2026-12-29
+
+A program needs no change, and a driver none to compile. But package `driver` asks for two
+things more plainly than it did, and `drivertest` checks them, so a driver that has passed
+until now may fail:
+
+- A topic and a procedure of the same name are two endpoints, and a driver keeps them apart.
+  Otherwise a message on the topic has whoever serves the procedure do something nobody
+  asked for.
+- A subscription that starts later is told of the connection as well, and not only those that
+  were there when it was lost or came back: `Fail` while there is none, and `Recover` once the
+  subscription is in place.
+
+`drivertest` also finds more of what a driver was not to do before: to be held up by something
+that was given up, or by a call that is given up just as its answer arrives; to say that an
+answer did not get out when it has; to deliver an old message to a late subscriber a moment
+after it has started; and to leave out the last message of a retained topic for one who joins
+somebody that has heard it already.
+
+Fixed:
+
+- In `examples/brokers`, a message on a topic was handled as a request to the procedure of the
+  same name. Requests and answers now have names of their own on the broker, so a program with
+  the driver from before does not understand one with this. A topic of such a name is refused,
+  and a pattern no longer receives them.
+- In `examples/brokers`, a `Stream` that nobody was subscribed to when a lost connection came
+  back went on failing, for whoever subscribed then, until a message arrived.
+- The NATS driver in there could say of a subscription that it works before the server knew
+  of it, if it started just as a lost connection came back.
+- The MQTT driver in there kept the last messages of a retained topic that nobody read any
+  more, and all of them after `Close`.
+- `drivertest` took a message that was still on its way for an old one, and failed a driver
+  that was only slow. It closed one now and then while a request was still being answered,
+  which the package never does, so that a driver that relies on it could fail or crash. And
+  it passed one now and then that does not wait, when a subscription is stopped, for the
+  message that is just being delivered. With a `Pattern` and no `Topic` it failed every driver.
+
+In the documents: that a layer which is there to keep something from happening is safer
+without `Next`, how long `Open` over NATS can take to give up, that a NATS server does not
+say that nobody serves a procedure as long as somebody reads everything, that `Close` does
+not wait for what `Hooks.Unavailable` is told of something declared after it has begun, that
+`Subscription.Dropped` does not count what never arrived, and that a state falls behind without
+a word if its messages take longer to decode than they take to come.
+
 ## v0.3.0 — 2026-12-28
 
 A program needs no change. A driver that can call does not compile until it has one:

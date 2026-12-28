@@ -38,8 +38,9 @@ import (
 // checks of topics or procedures are skipped. Without Retained or Pattern the
 // driver is checked to refuse such an endpoint.
 //
-// The names of Topic and Procedure are also used with a 2 after them, which matters
-// to a transport that has to know its names beforehand.
+// The names of Topic and Procedure are also used with a 2 after them, and that of
+// Procedure for a topic as well, which matters to a transport that has to know its names
+// beforehand.
 type Suite[M, Req, Res any] struct {
 	// Pair returns two programs that can reach each other. Every check asks for
 	// two new ones, declares on them, opens them and closes them.
@@ -83,7 +84,9 @@ type Suite[M, Req, Res any] struct {
 	Patience time.Duration
 
 	// Settle is how long to wait to conclude that something does not happen. It
-	// has to be longer than a message takes. The default is 100 milliseconds.
+	// has to be longer than a request and its answer take, or a check can miss what is
+	// wrong, and shorter than Patience. None fails a driver for being slow. The default is
+	// 100 milliseconds.
 	Settle time.Duration
 }
 
@@ -107,12 +110,13 @@ type check[M, Req, Res any] struct {
 func (s Suite[M, Req, Res]) checks() []check[M, Req, Res] {
 	type p = *pair[M, Req, Res]
 	either := cmp.Or(s.Topic, s.Procedure)
-	interrupted := func(ep driver.Endpoint) driver.Endpoint {
-		if s.Interrupt == nil {
+	given := func(there bool, ep driver.Endpoint) driver.Endpoint {
+		if !there {
 			return driver.Endpoint{}
 		}
 		return ep
 	}
+	interrupted := func(ep driver.Endpoint) driver.Endpoint { return given(s.Interrupt != nil, ep) }
 	cs := []check[M, Req, Res]{
 		{"messages arrive in the order they were sent", s.Topic, p.order},
 		{"a message is the sender's again when Send returns", s.Topic, p.ownership},
@@ -130,13 +134,16 @@ func (s Suite[M, Req, Res]) checks() []check[M, Req, Res] {
 		{"a call nobody answers ends", s.Procedure, p.nobody},
 		{"a request nobody takes is not kept for later", s.Procedure, p.notKept},
 		{"a call that is given up returns, and does not say it was not sent", s.Procedure, p.givenUp},
+		{"a call that is given up just as its answer arrives holds up nothing", s.Procedure, p.givenUpLate},
 		{"a request that is given up before it leaves is not handled", s.Procedure, p.unasked},
 		{"an answer that is given up before it leaves does not arrive", s.Procedure, p.unanswered},
 		{"an error from the handler is no answer", s.Procedure, p.refusal},
 		{"a slow handler holds up nothing else", s.Procedure, p.slowHandler},
+		{"a topic and a procedure of the same name are kept apart", given(s.Procedure.Name != "", s.Topic), p.sameName},
 		{"what was answered arrives although the driver closes", s.Procedure, p.lastAnswers},
 		{"what starts without a connection works once there is one", interrupted(either), p.connectedLater},
 		{"a driver that says that the connection is lost also says when it is back", interrupted(either), p.saysSo},
+		{"a subscription that starts later is told whether there is a connection", interrupted(s.Topic), p.toldLater},
 		{"a lost connection ends no subscription and delays no message", interrupted(s.Topic), p.reconnected},
 		{"a retained topic keeps its last message through a lost connection", interrupted(s.Retained), p.kept},
 		{"a request is handled once at most, and never late, whatever becomes of the connection", interrupted(s.Procedure), p.handledOnce},
@@ -152,7 +159,7 @@ func (s Suite[M, Req, Res]) checks() []check[M, Req, Res] {
 		cs = append(cs, check[M, Req, Res]{"a retained topic is refused", s.Topic, p.refusesRetained})
 	}
 	if s.Pattern.Name != "" {
-		cs = append(cs, check[M, Req, Res]{"a pattern receives the topics it matches, under their names", s.Pattern, p.pattern})
+		cs = append(cs, check[M, Req, Res]{"a pattern receives the topics it matches, under their names", given(s.Topic.Name != "", s.Pattern), p.pattern})
 	} else {
 		cs = append(cs, check[M, Req, Res]{"a pattern is refused", s.Topic, p.refusesPattern})
 	}
@@ -216,7 +223,8 @@ type pair[M, Req, Res any] struct {
 	id       string          // the label of the check
 	labelled context.Context // has it
 	stops    []func() error
-	serving  trouble // of every procedure
+	serving  trouble      // of every procedure
+	handling atomic.Int32 // requests that are not answered yet, of any
 }
 
 // theOtherWay declares with the two programs in each other's place.
@@ -278,8 +286,8 @@ func (p *pair[M, Req, Res]) ownTopic() {
 	p.send(send2, p.Message(2))
 	p.expect(r1, []*M{p.Message(1)})
 	p.expect(r2, []*M{p.Message(2)})
-	p.arrivedAs(r1, p.Topic.Name)
-	p.arrivedAs(r2, longer.Name)
+	p.arrivedAs(&r1.name, p.Topic.Name)
+	p.arrivedAs(&r2.name, longer.Name)
 }
 
 func (p *pair[M, Req, Res]) oneAtATime() {
@@ -330,33 +338,45 @@ func (p *pair[M, Req, Res]) stop() {
 	send := p.publisher(p.Topic)
 	receive := p.subscriber(p.Topic, driver.Reading{})
 	p.open()
+	p.stopsOnce(send, receive)
+	p.stopsOnce(send, receive) // a topic nobody reads any more may be read again
+}
 
-	// Twice, since a topic nobody reads any more may be read again.
-	for range 2 {
-		r := p.recorder()
-		stop := p.receive(receive, r)
-		p.connect(send, r)
+func (p *pair[M, Req, Res]) stopsOnce(send driver.Send, receive driver.Receive) {
+	p.t.Helper()
+	r := p.recorder()
+	stop := p.receive(receive, r)
+	p.connect(send, r)
 
-		// There is always one more message on its way.
-		r.pause.Store(true)
-		var sending sync.WaitGroup
-		ctx, enough := context.WithCancel(p.t.Context())
-		sending.Go(func() {
-			for ctx.Err() == nil {
-				p.flood(ctx, send)
-			}
-		})
-		p.await(func() bool { return r.busy.Load() })
-		p.must(p.returns("stop", stop), "stop receiving")
-		still := r.busy.Load()
-		r.stopped.Store(true)
-		enough()
-		sending.Wait()
-		p.sendAll(send)
-		time.Sleep(p.Settle)
-		if still || r.late.Load() {
-			p.t.Fatalf("the sink was called after stop had returned, or was still at it")
+	// One message is being delivered for as long as it takes to see whether stop waits for
+	// it, and there is always one more on its way.
+	block := newGate()
+	defer block.open()
+	within := block.wait
+	r.within.Store(&within)
+	r.pause.Store(true)
+	var sending sync.WaitGroup
+	ctx, enough := context.WithCancel(p.t.Context())
+	defer enough()
+	sending.Go(func() {
+		for ctx.Err() == nil {
+			p.flood(ctx, send)
 		}
+	})
+	p.reached(block, "no message arrived", &r.trouble)
+	unblock := time.AfterFunc(p.Settle, block.open)
+	p.must(p.returns("stop", stop), "stop receiving")
+	if unblock.Stop() {
+		p.t.Fatalf("stop returned while a message was being delivered")
+	}
+
+	r.stopped.Store(true)
+	enough()
+	sending.Wait()
+	p.sendAll(send)
+	time.Sleep(p.Settle)
+	if r.late.Load() {
+		p.t.Fatalf("the sink was called after stop had returned")
 	}
 }
 
@@ -365,12 +385,13 @@ func (p *pair[M, Req, Res]) nothingOld() {
 	early := p.subscriber(p.Topic, driver.Reading{})
 	receive := p.subscriber(p.Topic, driver.Reading{})
 	p.open()
-	p.connect(send, p.start(early))
-	p.sendAll(send)
-	time.Sleep(p.Settle)
+	first := p.start(early)
+	p.connect(send, first)
+	p.expect(first, p.sendAll(send)) // one that is still on its way is not old
 
 	late := p.start(receive)
-	time.Sleep(p.Settle)
+	time.Sleep(p.Settle) // for an old one to come, before the next takes its place
+	p.connect(send, late)
 	if n := len(late.messages()); n > 0 {
 		p.t.Fatalf("it received %d messages from before it subscribed", n)
 	}
@@ -412,6 +433,7 @@ func (p *pair[M, Req, Res]) unsent() {
 	if n := len(r.messages()); n > 0 {
 		p.t.Fatalf("%d messages arrived that had been given up before they left", n)
 	}
+	p.expect(r, p.sendAll(send)) // which it does not hold up
 }
 
 // tooLate calls f with a context that has ended, as one has that ends while a message is
@@ -447,9 +469,11 @@ func (p *pair[M, Req, Res]) fromWithin() {
 	r := p.start(receive)
 	p.connect(send, r)
 
-	over := make(chan struct{})
+	begins, over := newGate(), make(chan struct{})
+	begins.open() // it only tells
 	within := func() {
 		defer close(over)
+		begins.wait()
 		for _, use := range uses {
 			ctx, cancel := p.within(p.Settle)
 			_ = use(ctx)
@@ -458,6 +482,7 @@ func (p *pair[M, Req, Res]) fromWithin() {
 	}
 	r.within.Store(&within)
 	want := p.sendAll(send)
+	p.reached(begins, "no message arrived", &r.trouble)
 	_ = p.returns("what the sink sends and calls", func() error { <-over; return nil })
 	p.expect(r, want)
 }
@@ -475,13 +500,16 @@ func (p *pair[M, Req, Res]) retained() {
 	p.late(receive, func(r *recorder[M]) { p.has("a late subscriber", r, last, "before it subscribed") })
 	time.Sleep(p.Settle)
 
-	// Who comes back is as late as who came late, and so is who joins another.
+	// Who comes back is as late as who came late, and so is who joins another, whether or
+	// not that one has heard it by then.
 	hearsIt := func(r *recorder[M]) {
 		p.t.Helper()
 		p.expect(r, []*M{last})
 	}
 	p.late(receive, hearsIt)
-	p.start(early)
+	other := p.start(early)
+	p.late(receive, hearsIt)
+	hearsIt(other)
 	p.late(receive, hearsIt)
 }
 
@@ -508,6 +536,8 @@ func (p *pair[M, Req, Res]) unkept() {
 	p.tooLate("Send", func(ctx context.Context, i int) error { return send(ctx, p.Message(i)) })
 	time.Sleep(p.Settle)
 	p.late(receive, func(r *recorder[M]) { p.expect(r, []*M{p.Message(1)}) })
+	p.send(send, p.Message(2)) // which it does not hold up
+	p.late(receive, func(r *recorder[M]) { p.has("a subscriber", r, p.Message(2), "after those") })
 }
 
 // kept loses the connection as restarting a broker does, which may then have
@@ -573,14 +603,16 @@ func (p *pair[M, Req, Res]) pattern() {
 	want := p.sendAll(send)
 	p.expect(r, want)
 	p.expect(named, want)
-	p.arrivedAs(r, p.Topic.Name)
+	p.arrivedAs(&r.name, p.Topic.Name)
 }
 
 func (p *pair[M, Req, Res]) answers() {
 	call := p.caller(p.Procedure)
-	p.serve(p.Procedure, p.answer)
+	served := p.serve(p.Procedure, p.answer)
 	p.open()
 	p.connectProcedure(call)
+	p.answered()
+	served.unsaid.Store(0) // some of those before may have been given up
 
 	errs := make([]error, messages)
 	got := make([]driver.Message, messages)
@@ -595,6 +627,11 @@ func (p *pair[M, Req, Res]) answers() {
 	// Only now, since an answer is the caller's and does not change with the next one.
 	for i, m := range got {
 		p.isAnswer(fmt.Sprint("call ", i), m, p.Request(i+1))
+	}
+	p.arrivedAs(&served.name, p.Procedure.Name)
+	p.answered()
+	if n := served.unsaid.Load(); n > 0 {
+		p.t.Fatalf("every call was answered, and %d times Answer said that the answer did not get out%s", n, p.serving.why())
 	}
 }
 
@@ -660,7 +697,7 @@ func (p *pair[M, Req, Res]) givenUp() {
 	p.connectProcedure(call)
 
 	first := p.background(call, p.Request(1))
-	p.reached(block)
+	p.reached(block, "the request did not reach the handler", &p.serving)
 	if err := p.giveUp(first); !errors.Is(err, context.Canceled) || errors.Is(err, driver.ErrNotSent) {
 		p.t.Fatalf("the handler has the request, and it returned %v, which is not the error of its context alone", err)
 	}
@@ -668,6 +705,43 @@ func (p *pair[M, Req, Res]) givenUp() {
 	// The answer nobody waited for is not that of whoever asks next.
 	block.open()
 	p.gets(call, p.Request(2))
+}
+
+// givenUpLate gives up many calls at once while their answers come in, somewhat later each
+// time. Whether one still gets its answer is left to chance. But whoever hands an answer over
+// is not to wait for one who has gone.
+func (p *pair[M, Req, Res]) givenUpLate() {
+	call := p.caller(p.Procedure)
+	p.serve(p.Procedure, p.answer)
+	p.open()
+	p.connectProcedure(call)
+
+	// ask makes many calls at once, and gives up the others when enough of them are answered.
+	ask := func(calls, enough int) (took time.Duration) {
+		begun := time.Now()
+		ctx, cancel := p.within(p.Patience / 10)
+		defer cancel()
+		var answered atomic.Int32
+		var calling sync.WaitGroup
+		for i := range calls {
+			calling.Go(func() {
+				if asked(ctx, call, p.Request(i%messages+1)) == nil && int(answered.Add(1)) == enough {
+					cancel()
+				}
+			})
+		}
+		_ = p.returns("one of several calls", func() error { calling.Wait(); return nil })
+		p.gets(call, p.Request(1))
+		return time.Since(begun)
+	}
+	one := ask(1, 1)
+	calls := 2 // or as many as make little difference to the transport
+	for calls < 5*messages && ask(2*calls, 2*calls) < max(2*one, p.Patience/50) {
+		calls *= 2
+	}
+	for round, begun := 0, time.Now(); round < messages && time.Since(begun) < p.Patience; round++ {
+		ask(calls, 1+round*calls/messages)
+	}
 }
 
 func (p *pair[M, Req, Res]) unasked() {
@@ -687,6 +761,7 @@ func (p *pair[M, Req, Res]) unasked() {
 	if n := handled.Load(); n > 0 {
 		p.t.Fatalf("%d requests were handled that had been given up before they left", n)
 	}
+	p.gets(call, p.Request(1)) // which it does not hold up
 }
 
 // unanswered has the handler give up each answer before it leaves, as the package does
@@ -719,6 +794,8 @@ func (p *pair[M, Req, Res]) unanswered() {
 	if arrived > 0 {
 		p.t.Fatalf("%d answers arrived that had been given up before they left", arrived)
 	}
+	served.tooLate.Store(false)
+	p.gets(call, p.Request(1)) // which it does not hold up
 }
 
 func (p *pair[M, Req, Res]) refusal() {
@@ -763,7 +840,7 @@ func (p *pair[M, Req, Res]) slowHandler() {
 
 	first := p.background(call, p.Request(1))
 	defer func() { _ = p.giveUp(first) }()
-	p.reached(block)
+	p.reached(block, "the request did not reach the handler", &p.serving)
 	p.gets(call, p.Request(2))
 
 	if p.Topic.Name != "" {
@@ -773,13 +850,47 @@ func (p *pair[M, Req, Res]) slowHandler() {
 	}
 }
 
+// sameName has a topic with the name of the procedure. A program that takes a message for a
+// request does what nobody has asked for.
+//
+// It counts what arrives and does not look at it, for either can be decoded as the other, or
+// as nothing at all.
+func (p *pair[M, Req, Res]) sameName() {
+	topic := p.Topic
+	topic.Name = p.Procedure.Name
+	send, receive := p.publisher(topic), p.subscriber(topic, driver.Reading{})
+	served := p.serve(p.Procedure, p.answer)
+	ask := p.caller(p.Procedure)
+	var calls atomic.Int32
+	call := func(ctx context.Context, req any) (driver.Message, error) {
+		calls.Add(1)
+		return ask(ctx, req)
+	}
+	p.open()
+	r := p.start(receive)
+	p.connectProcedure(call)
+	p.connect(send, r)
+
+	p.expect(r, p.sendAll(send))
+	if n := served.handled.Load(); n > calls.Load() { // however late one of those is
+		p.t.Fatalf("%d calls were made, and %d requests handled: messages of a topic with the name of the procedure were taken for requests", calls.Load(), n)
+	}
+
+	before := r.delivered.Load() // which is all that was sent, since the last one has arrived
+	p.gets(call, p.Request(1))
+	time.Sleep(p.Settle)
+	if r.delivered.Load() > before {
+		p.t.Fatalf("a request was delivered as a message of a topic with the name of the procedure")
+	}
+}
+
 // lastAnswers closes the server as soon as it has answered.
 func (p *pair[M, Req, Res]) lastAnswers() {
 	call := p.caller(p.Procedure)
 	block := newGate()
 	defer block.open()
 	var arrived atomic.Int32
-	served := p.serve(p.Procedure, func(req *Req) (*Res, error) {
+	p.serve(p.Procedure, func(req *Req) (*Res, error) {
 		if !p.Equal(req, p.Request(0)) {
 			arrived.Add(1)
 			block.wait()
@@ -800,9 +911,7 @@ func (p *pair[M, Req, Res]) lastAnswers() {
 		p.t.Fatalf("%d of %d requests reached the handler within %v", arrived.Load(), messages, p.Patience)
 	}
 	block.open()
-	if !p.await(func() bool { return served.busy.Load() == 0 }) {
-		p.t.Fatalf("%d answers were not taken within %v", served.busy.Load(), p.Patience)
-	}
+	p.answered()
 	p.leave(&p.b)
 	for range messages {
 		p.must(p.returns("a call", func() error { return <-called }), "a call that was answered before the driver closed")
@@ -840,14 +949,70 @@ func (p *pair[M, Req, Res]) saysSo() {
 		p.t.Fatalf("the connection is back, and the driver has not said so within %v%s%s", p.Patience, both.r.why(), p.serving.why())
 	}
 
-	// What is sent from then on arrives, so once is enough.
 	if receiving {
-		both.r.forget()
-		p.ready(both.send)
-		if !p.await(both.r.connected.Load) {
-			p.t.Fatalf("the driver has said that the connection is back, and what was sent after that did not arrive within %v", p.Patience)
-		}
+		p.arrivesNow(both.send, both.r)
 	}
+}
+
+// arrivesNow checks that what is sent from now on reaches r, as the driver has said, so once
+// is enough.
+func (p *pair[M, Req, Res]) arrivesNow(send driver.Send, r *recorder[M]) {
+	p.t.Helper()
+	r.forget()
+	p.ready(send)
+	if !p.await(r.connected.Load) {
+		p.t.Fatalf("the driver has said that the connection is back, and what was sent after that did not arrive within %v", p.Patience)
+	}
+}
+
+// toldLater does what startsLater says twice, the second time while somebody else goes on
+// reading the topic: a driver may ask a broker for it only once, however many do.
+func (p *pair[M, Req, Res]) toldLater() {
+	send := p.publisher(p.Topic)
+	receive, other := p.subscriber(p.Topic, driver.Reading{}), p.subscriber(p.Topic, driver.Reading{})
+	p.open()
+	p.startsLater(send, receive, p.recorder())
+
+	stays := p.start(other)
+	p.connect(send, stays)
+	p.startsLater(send, receive, stays)
+}
+
+// startsLater ends a subscription that fails. It starts it again while there is no
+// connection, and once that is back. Whoever reads the topic takes it for one that fails
+// until it is told otherwise. The driver does not know that, so it has to say of every
+// subscription when it is in place.
+func (p *pair[M, Req, Res]) startsLater(send driver.Send, receive driver.Receive, stays *recorder[M]) {
+	p.t.Helper()
+	r := p.recorder()
+	var mend func()
+	p.during(receive, r, func() {
+		p.connect(send, r)
+		r.Recover() // as in saysSo
+		stays.Recover()
+		mend = p.interrupt()
+		time.Sleep(p.Settle) // until the driver knows
+	})
+	if !r.failing() {
+		mend()
+		p.t.Skipf("the driver does not say that the connection is lost")
+	}
+	p.late(receive, func(r *recorder[M]) {
+		if !p.await(r.failing) {
+			p.t.Fatalf("there is no connection, and a subscription that has started since is not told so within %v", p.Patience)
+		}
+	})
+	mend()
+	p.ready(send)
+	p.await(func() bool { return !stays.failing() })
+	time.Sleep(p.Settle) // until the driver has told everybody whom it tells of that
+
+	p.during(receive, r, func() {
+		if !p.await(func() bool { return !r.failing() }) {
+			p.t.Fatalf("the connection is back, and a subscription that has started since is not told so within %v%s", p.Patience, r.why())
+		}
+		p.arrivesNow(send, r)
+	})
 }
 
 func (p *pair[M, Req, Res]) reconnected() {
@@ -919,7 +1084,7 @@ func (p *pair[M, Req, Res]) handledOnce() {
 	p.connectProcedure(callBack)
 
 	first := p.background(call, p.Request(1))
-	p.reached(block)
+	p.reached(block, "the request did not reach the handler", &p.serving)
 	mend := p.interrupt()
 	time.Sleep(p.Settle) // until the drivers know
 	second, third := p.background(call, p.Request(2)), p.background(callBack, p.Request(2))
@@ -1030,7 +1195,7 @@ func (p *pair[M, Req, Res]) caller(ep driver.Endpoint) driver.Call {
 // serve has b answer the requests to ep with f.
 func (p *pair[M, Req, Res]) serve(ep driver.Endpoint, f func(req *Req) (*Res, error)) *servant[Req, Res] {
 	p.t.Helper()
-	s := &servant[Req, Res]{trouble: &p.serving, f: f}
+	s := &servant[Req, Res]{trouble: &p.serving, handling: &p.handling, f: f}
 	p.must(driver.DeclareServer(p.b, ep, s), "declare a server")
 	return s
 }
@@ -1148,13 +1313,14 @@ func (p *pair[M, Req, Res]) gets(call driver.Call, req *Req) {
 	p.isAnswer("another call", m, req)
 }
 
-// reached waits until a request is held up by g.
-func (p *pair[M, Req, Res]) reached(g *gate) {
+// reached waits until g holds something up. If nothing gets there, the failure says that it
+// did not, and what went wrong on the way.
+func (p *pair[M, Req, Res]) reached(g *gate, itDidNot string, on *trouble) {
 	p.t.Helper()
 	select {
 	case <-g.reached:
 	case <-time.After(p.Patience):
-		p.t.Fatalf("the request did not reach the handler within %v%s", p.Patience, p.serving.why())
+		p.t.Fatalf("%s within %v%s", itDidNot, p.Patience, on.why())
 	}
 }
 
@@ -1175,12 +1341,19 @@ func (p *pair[M, Req, Res]) interrupt() (mend func()) {
 func (p *pair[M, Req, Res]) late(receive driver.Receive, look func(r *recorder[M])) {
 	p.t.Helper()
 	r := p.recorder()
-	stop := p.receive(receive, r)
-	defer func() { p.must(p.returns("stop", stop), "stop receiving") }()
-	look(r)
+	p.during(receive, r, func() { look(r) })
 }
 
-// close ends whatever has not ended yet.
+// during calls f while there is a subscription into r.
+func (p *pair[M, Req, Res]) during(receive driver.Receive, r *recorder[M], f func()) {
+	p.t.Helper()
+	stop := p.receive(receive, r)
+	defer func() { p.must(p.returns("stop", stop), "stop receiving") }()
+	f()
+}
+
+// close ends whatever has not ended yet. Nothing is in progress any more when a driver
+// closes: it may rely on that.
 func (p *pair[M, Req, Res]) close() {
 	p.t.Helper()
 	stops := p.stops
@@ -1188,8 +1361,17 @@ func (p *pair[M, Req, Res]) close() {
 	for _, stop := range slices.Backward(stops) {
 		p.must(p.returns("stop", stop), "stop receiving")
 	}
+	p.answered()
 	p.leave(&p.a)
 	p.leave(&p.b)
+}
+
+// answered waits until every request that has arrived is.
+func (p *pair[M, Req, Res]) answered() {
+	p.t.Helper()
+	if !p.await(func() bool { return p.handling.Load() == 0 }) {
+		p.t.Fatalf("%d answers were not taken within %v", p.handling.Load(), p.Patience)
+	}
 }
 
 // leave closes one of the programs, unless that has been done.
@@ -1287,10 +1469,11 @@ func (p *pair[M, Req, Res]) expect(r *recorder[M], want []*M) {
 	}
 }
 
-func (p *pair[M, Req, Res]) arrivedAs(r *recorder[M], topic string) {
+// arrivedAs checks the name under which something has arrived that was sent to want.
+func (p *pair[M, Req, Res]) arrivedAs(name *atomic.Value, want string) {
 	p.t.Helper()
-	if name := r.name.Load(); name != topic {
-		p.t.Fatalf("a message on %q arrived under the name %q", topic, name)
+	if got := name.Load(); got != want {
+		p.t.Fatalf("what was sent to %q arrived under the name %q", want, got)
 	}
 }
 
@@ -1379,8 +1562,12 @@ func (t *trouble) why() string {
 // servant is a handler that answers with f.
 type servant[Req, Res any] struct {
 	*trouble
-	f    func(req *Req) (*Res, error)
-	busy atomic.Int32 // requests that are not answered yet
+	handling *atomic.Int32
+	f        func(req *Req) (*Res, error)
+	handled  atomic.Int32 // requests, whatever became of them
+	name     atomic.Value // under which the last one arrived
+
+	unsaid atomic.Int32 // answers that did not get out, as Answer said
 
 	// tooLate has it give up each answer before it leaves.
 	tooLate atomic.Bool
@@ -1389,8 +1576,10 @@ type servant[Req, Res any] struct {
 }
 
 func (s *servant[Req, Res]) Handle(ctx context.Context, m driver.Message, answer driver.Answer) {
-	s.busy.Add(1)
-	defer s.busy.Add(-1)
+	s.handling.Add(1)
+	defer s.handling.Add(-1)
+	s.handled.Add(1)
+	s.name.Store(m.Name())
 	var res any
 	req := new(Req)
 	err := m.Decode(req)
@@ -1411,6 +1600,7 @@ func (s *servant[Req, Res]) Handle(ctx context.Context, m driver.Message, answer
 		return
 	}
 	if err := answer(ctx, res, err); err != nil {
+		s.unsaid.Add(1)
 		s.Fail(fmt.Errorf("answer: %w", err))
 	}
 }
@@ -1434,13 +1624,15 @@ type recorder[M any] struct {
 	overlapped atomic.Bool
 	stopped    atomic.Bool
 	late       atomic.Bool
-	name       atomic.Value
+	delivered  atomic.Int32 // messages, whatever they are
+	name       atomic.Value // under which the last one arrived
 
 	received sync.Mutex
 	got      []*M
 }
 
 func (r *recorder[M]) Deliver(m driver.Message) {
+	r.delivered.Add(1)
 	if r.busy.Swap(true) {
 		r.overlapped.Store(true)
 	}

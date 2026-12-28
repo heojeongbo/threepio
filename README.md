@@ -153,8 +153,8 @@ It is said once that an endpoint has begun to fail, however often it does, and o
 that it works again. Of a pattern that is said for each topic by its own name, so one
 broken sender among many is named and does not drown out the rest. `Unavailable` names
 what is `Optional` and not there. Once `Close` has returned, none of them is called any
-more, unless the program goes on to declare something. That is enough for a log or a
-gauge. To see every message, put
+more, unless the program declares something after it has begun to close. That is enough
+for a log or a gauge. To see every message, put
 [a layer](docs/DRIVERS.md#a-layer-in-front-of-a-driver) in front of the driver.
 
 ## Whose a message is
@@ -226,7 +226,9 @@ all := threepio.NewStream(n, greenhouse.Temperature.Under("house/{name}"))
 - **Current, or not there.** `Get` never returns a message older than the program
   said it may be, counted from when it arrived, by the program's own clock. How old
   it was by then only its sender can say: have it put the time in the message, and
-  ask `Last`. A connection that is lost takes nothing back. What is there stays until
+  ask `Last`. That matters most where a message takes longer to decode than the next
+  one takes to come, since they then wait for their turn, more and more of them. A
+  connection that is lost takes nothing back. What is there stays until
   it is too old, and with `NeverStale` for good, so listen to
   [`Hooks`](#what-goes-wrong-by-itself) where that matters. `Recovered` says that
   messages arrive again, and not that one has.

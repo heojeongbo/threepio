@@ -257,6 +257,15 @@ answer.
 A response that cannot be encoded is such an error as well. The request has been acted
 on by then, so it is a refusal, and never `ErrNotSent`.
 
+To a broker, a request is a message like any other, and a procedure has the same kind of
+name as a topic. If both are called `greenhouse/valve`, every message on the topic is an
+order to whoever serves the procedure. So have requests and answers travel under names of
+their own, such as `requests/greenhouse/valve`, and refuse a topic that is called like
+that. A pattern matches them all the same, so leave them out there. And take nothing for a
+request that does not say where its answer goes: whoever sent it asks for none.
+[`mqttdriver`](../examples/brokers/mqttdriver/mqtt.go) and
+[`natsdriver`](../examples/brokers/natsdriver/nats.go) do so.
+
 Whoever called waits for the answer, and returns it as it came:
 
 ```go
@@ -317,6 +326,11 @@ with `Recover` when it is back. That is once the broker has confirmed the
 subscription. The connection is there a moment sooner, and what is sent in between
 reaches nobody.
 
+A subscription that starts later is told as well: with `Fail` while there is no connection,
+and with `Recover` once it is in place. The one before it may have ended while it failed. To
+the program the topic fails until it hears otherwise, and without this it would hear so from
+the next message, whenever that comes.
+
 The network in memory has no connection to lose, but behaves as if it had when a test
 asks for that. So this is what it comes to, once for each subscription:
 
@@ -361,11 +375,11 @@ refuse.
 ordinary test gets to: that programs start and end without a connection, that a
 subscription and the last message of a retained topic outlive it, that nothing is
 handled twice, or late, and that a program which is told of the loss is told of the end
-of it. UDP has no connection. What it has is a buffer that can be full, and a write
-that waits for room. So the sockets of the test have one too, which `Interrupt` fills.
+of it, even if it was not subscribed just then. UDP has no connection. What it has is a
+buffer that can be full, and a write that waits for room. So the sockets of the test have
+one too, which `Interrupt` fills.
 
-These are the mistakes it finds most easily, because they are the easy ones to
-make:
+These mistakes are easy to make, and it finds them:
 
 - Reporting a timeout as `ErrNotSent`. The other side may be at it.
 - Leaving on what the client library does for a lost connection. Many keep what
@@ -386,20 +400,23 @@ make:
   still for good.
 - Returning an answer in a buffer that the next one is read into. It is decoded only
   once `Call` has returned it.
+- Handing an answer over on a channel without room for it. If the call has just been given
+  up nobody takes it, and whoever hands it over waits for good, with everybody else's.
 - Returning `context.Cause(ctx)` where `ctx.Err()` is asked for. The cause is the
   program's, and can be the `ErrNotSent` of another request.
 - Waiting for a connection in `Open`. Two programs that wait for each other never
   start.
 - Calling `Recover` when the client library says that it is connected, and not when
-  the broker has confirmed the subscription.
+  the broker has confirmed the subscription. Or calling it for the subscriptions that
+  there are at that moment, and for none that starts after it. One that starts while there
+  is no connection has to hear that as well, by `Fail`.
+- Having a procedure go by its plain name on a transport where a topic can have the same.
+  Every message on that topic is then a request.
 - Disconnecting while the last message, or the last answer, is still on its way
   through the client library.
 - Comparing names with a pattern that the broker has compared already. A program that
   reads a topic by its name as well is sent each message twice, once for each, and then
   hands both on to both.
-- Numbering the requests from 1 again in every run. The answer to one of the last
-  run then passes for that to another of this one, unless each run has answers
-  sent to a name of its own.
 - Calling the handler on the goroutine that receives, so that one slow request
   stops every message.
 - Returning from `stop` while a message is still being delivered.
@@ -409,6 +426,22 @@ make:
 - Acknowledging a request to a broker once it has been handled. If the connection
   is lost before that, the broker delivers it again.
 - Leaving a goroutine running after `Close`.
+
+These are as easy to make, and it does not find them. A driver that could make one needs a
+test of its own for that:
+
+- Calling `Recover`, when the broker answers, for whoever is subscribed by then. It was
+  asked for those who were there when it was asked, and may not have heard of the others
+  yet. That takes many who come and go while the connection does, such as in
+  [`recover_test.go`](../examples/brokers/recover_test.go).
+- Numbering the requests from 1 again in every run. The answer to one of the last
+  run then passes for that to another of this one, unless each run has answers
+  sent to a name of its own.
+- Keeping the last message of a retained topic for those who join others, and never letting
+  go of it. Once the last of them has left it is old, and takes up room.
+- Leaving it to the client library how much it queues of what arrives. If a message takes
+  longer to decode than the next one takes to come, the queue grows to whatever the library
+  has for that, such as 64 MB. Each of them passes for new when it is delivered.
 
 ## How others call it
 
@@ -446,28 +479,30 @@ the connection to the others.
 
 ## A layer in front of a driver
 
-A layer changes one thing about the driver behind it, such as to count, to log,
-or to forbid. It embeds that driver, says so with `Next`, and implements the
-operation it changes:
-
-```go
-// readOnly is a layer that takes sending away and says nothing about the rest.
-type readOnly struct{ driver.Driver }
-
-var errReadOnly = errors.New("read only")
-
-func (l readOnly) Next() driver.Driver { return l.Driver }
-
-func (readOnly) DeclarePublisher(driver.Endpoint) (driver.Send, error) { return nil, errReadOnly }
-```
-
-This one keeps a program from publishing, and not from calling, which can change as much
-on the other side. A layer that is there to keep something from happening has to
-implement every operation that does it.
-
-One that gives up on a call sooner than the program would returns `threepio.ErrNoAnswer`,
-which says that the request may have been acted on.
+A layer changes one thing about the driver behind it, such as to count, to log or to
+trace. It embeds that driver, says so with `Next`, and implements the operation it
+changes. [EXTENSIBILITY.md](EXTENSIBILITY.md#how-it-was-kept-at-that) has all of one that
+counts what is sent.
 
 The operations it does not mention are found behind it, by `driver.Find`. Inside
 a layer, use `driver.DeclarePublisher` and the like to reach the next driver,
 which look the same way.
+
+One that gives up on a call sooner than the program would returns `threepio.ErrNoAnswer`,
+which says that the request may have been acted on.
+
+What a layer does not mention goes past it, and so will what is added to package `driver`
+after it was written. That is what one wants of a layer that counts, and not of one that is
+there to keep something from happening: if it takes `Publisher` away, a program can still
+call, which can change as much on the other side. So leave out `Next`. Then what is not
+mentioned is refused:
+
+```go
+// readOnly lets a program receive, and nothing else. It has no Next, so whatever else is
+// behind it is refused, and so will be what package driver has yet to get.
+type readOnly struct{ driver.Driver }
+
+func (l readOnly) DeclareSubscriber(ep driver.Endpoint, r driver.Reading) (driver.Receive, error) {
+	return driver.DeclareSubscriber(l.Driver, ep, r)
+}
+```
