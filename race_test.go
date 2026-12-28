@@ -1,6 +1,7 @@
 package threepio_test
 
 import (
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -62,4 +63,26 @@ func TestNode_EverythingAtOnce(t *testing.T) {
 		over.Store(true)
 		working.Wait()
 	})
+}
+
+// TestNode_DeclareAtOnce has several goroutines put one program together.
+func TestNode_DeclareAtOnce(t *testing.T) {
+	x := require.New(t)
+	a, b := newPair(t)
+	sends := make([]*threepio.Publisher[reading], 20)
+	reads := make([]*threepio.State[reading], len(sends))
+	var declaring sync.WaitGroup
+	for i := range sends {
+		topic := temperature.Under(fmt.Sprint("house/", i))
+		declaring.Go(func() { sends[i] = threepio.NewPublisher(a, topic) })
+		declaring.Go(func() { reads[i] = threepio.NewState(b, topic, time.Minute) })
+	}
+	declaring.Wait()
+	open(t, a, b)
+	for i, p := range sends {
+		send(t, p, reading{i})
+		v, ok := reads[i].Get()
+		x.True(ok)
+		x.Equal(&reading{i}, v)
+	}
 }

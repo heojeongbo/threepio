@@ -26,7 +26,8 @@ import (
 //
 // Declaring first is what lets a transport that fixes its endpoints as it
 // starts be used like one that does not, and what puts every endpoint that
-// cannot work in the error of one call at startup.
+// cannot work in the error of one call at startup. Several goroutines may declare at
+// once, and have to be done before Open is called: what comes after that is too late.
 type Node struct {
 	// Hooks observe the node. Set them before Open.
 	Hooks Hooks
@@ -50,7 +51,7 @@ type Node struct {
 	mu      sync.Mutex
 	phase   phase
 	feeds   []opener
-	served  []string    // the services that have a handler
+	served  []string    // the procedures that have a handler
 	refused []*endpoint // what cannot be used; once Open runs, it alone adds to it
 
 	// busy counts the sends, calls and handlers in progress. It grows only
@@ -103,8 +104,12 @@ func (p phase) usable() error {
 
 // Hooks are told what has no caller to return an error to. Any of them may be
 // nil. They are called on the goroutine that found out, which can be the one
-// that receives messages, so they return quickly and do not use the node. Several
-// goroutines can call one at once.
+// that receives messages and hold a lock of the driver, so they return quickly and
+// use no node on that transport. Several goroutines can call one at once, but what is
+// said of one endpoint is said in the order in which it happened.
+//
+// A topic that a pattern has found counts as an endpoint of its own when its messages
+// cannot be decoded, so what is wrong with one is not said of the others.
 type Hooks struct {
 	// Unavailable is called once for each endpoint the program has to do
 	// without: by Open for an [Optional] one that cannot be used, whatever else
@@ -113,11 +118,17 @@ type Hooks struct {
 
 	// Failing is called when an endpoint starts to fail: its messages or
 	// requests cannot be decoded, the transport reports an error receiving them,
-	// its handler returns one, or an answer does not get out. It is not called
-	// again for that endpoint until something has worked in between, so what fails
-	// a hundred times a second is said once. What ends because the node closes has
-	// not failed.
+	// such as a lost connection, its handler returns one, or an answer does not get
+	// out. It is not called again for that endpoint until it has recovered, so what
+	// fails a hundred times a second is said once. What ends because the node
+	// closes has not failed.
 	Failing func(ep Endpoint, err error)
+
+	// Recovered is called when an endpoint that Failing was called for works again:
+	// the next message or request has come through, or the transport reports that
+	// they will. Of a [Stream] that nobody is subscribed to any more neither can be
+	// known, so it is not called before somebody is.
+	Recovered func(ep Endpoint)
 }
 
 // New returns a node on the transport of d. The node owns d and closes it. For
@@ -213,7 +224,8 @@ func (n *Node) start(ctx context.Context) error {
 // closes the transport. An Open in progress is given up.
 //
 // It returns what went wrong on the way, and the same error every time it is
-// called. It waits for handlers, so it must not be called from one.
+// called. It waits for handlers, so it must not be called from one, and one that
+// takes no notice of its ctx keeps it waiting.
 func (n *Node) Close() error {
 	n.closeOnce.Do(func() {
 		n.mu.Lock()

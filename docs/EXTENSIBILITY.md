@@ -2,9 +2,10 @@
 
 A design is open to a change if making it touches one place. This is what the
 package was made to have added to it, what each of those touches, and what was
-done to keep it at that. [DESIGN.md](DESIGN.md) says why the package is shaped
-like this, and [DRIVERS.md](DRIVERS.md) walks through the addition it was made
-for first of all, one more transport.
+done to keep it at that. [ARCHITECTURE.md](ARCHITECTURE.md) has the parts and how they
+work together, [DESIGN.md](DESIGN.md) says why they are shaped like this, and
+[DRIVERS.md](DRIVERS.md) walks through the addition it was made for first of all, one
+more transport.
 
 ## What can be added
 
@@ -15,7 +16,7 @@ is:
 flowchart TB
     subgraph program["your program"]
         direction LR
-        contract["the contract<br/>+ a topic, a service"] --> reader["what it declares<br/>+ a reader of your own"]
+        contract["the contract<br/>+ a topic, a procedure"] --> reader["what it declares<br/>+ a reader of your own"]
     end
     program --> node["nodes<br/>+ one for each peer"]
     node --> layer["layers<br/>+ log, count, trace, forbid"]
@@ -30,7 +31,7 @@ flowchart TB
 | use two at once | which endpoints go where, for `Mux` | that line |
 | encode messages in another way | a `driver.Codec`, for a driver that takes one | that line |
 | log, count, trace or forbid, on any transport | a layer | that line |
-| say one more thing to each other | a `Topic` or a `Service` in the contract | the programs that say it |
+| say one more thing to each other | a `Topic` or a `Procedure` in the contract | the programs that say it |
 | deal with one more of a kind | nothing | how many nodes the program opens |
 | read a topic in a way of your own | a type on top of `State` or `Stream` | the programs that read it like that |
 | use what only one transport has | an interface that says what you need of it | the one program that needs it |
@@ -47,7 +48,7 @@ has [a section of its own](#asking-transports-for-something-new).
 **Both sides depend on `driver`, and `driver` on neither.** A program is written
 against the package, a driver against `driver`, and only `main` imports the two of
 them. So either can be replaced, tested or added to without the other. The arrows
-are in [DESIGN.md](DESIGN.md#one-boundary).
+are in [ARCHITECTURE.md](ARCHITECTURE.md#one-boundary).
 
 **A driver implements what its transport can do, and no more.** Next to `Driver`
 there are four small interfaces rather than one large one. UDP has two of them,
@@ -144,7 +145,7 @@ An endpoint is on one of the two and never on both, so nothing is done twice.
 
 ## Asking transports for something new
 
-Suppose programs want to know whether anybody serves a service. It takes:
+Suppose programs want to know whether anybody serves a procedure. It takes:
 
 1. in `driver`, an interface with one method that declares it, next to `Caller`
    and the others, and a function that finds it, next to `DeclareCaller`,
@@ -157,7 +158,7 @@ No other driver changes, and no program. One that asks for it over a driver from
 before finds out as it opens, and one that can do without says `Optional()`:
 
 ```
-threepio: probe "/greenhouse/valve/set": the transport does not probe: unsupported operation
+threepio: probe "greenhouse/valve/set": the transport does not probe: unsupported operation
 ```
 
 ## What may grow, and how
@@ -168,7 +169,7 @@ For whoever changes the package and does not want to break those who use it:
 |---|---|---|
 | `Endpoint`, `Reading`, `Hooks`, `Route`, `drivertest.Suite` | a field that means what held before when it is left out | nobody has to mention it |
 | `NewState` and the others that declare | an `Option` | the calls that are there stay as they are |
-| `Sink`, `Handler` | a method | drivers call them, and a layer that changes one embeds it |
+| `Sink`, `Handler` | a method, as they got `Recover` | drivers call them, and a layer that changes one embeds it |
 | `Driver`, `Publisher`, `Subscriber`, `Caller`, `Server`, `Message`, `Codec` | nothing, but another interface next to them | others implement them, and none would compile |
 | an error | one that says more and wraps it | `errors.Is` finds the one from before |
 
@@ -182,9 +183,13 @@ That takes an interface, as above, so that the package can see who knows of it.
   of its driver. A program can ask for more with `driver.Find`, and is then tied to
   that transport in the one place that says so. `Find` looks through layers, and
   not into a `Mux`, which cannot tell which of its drivers is meant.
-- **A layer that forbids something forbids what it knows of.** An operation that is
-  added later goes past it. One that is there for safety has to be looked at again
-  then.
+- **A pattern reads one transport.** Behind a `Mux` it belongs to one driver like any
+  other endpoint. A topic that has moved to another is not found by a pattern that has
+  not, so let what one pattern reads move together, or read each part with a pattern of
+  its own.
+- **A layer that forbids something forbids what it knows of.** It has to implement every
+  operation that would do it, and one that is added to the package later goes past it.
+  A layer that is there for safety has to be looked at again then.
 - **Acknowledged messages, work queues and streaming calls** are
   [left out](../README.md#what-it-leaves-out) on purpose. If one ever comes, it
   comes as an operation of its own, and changes nothing about those there are.

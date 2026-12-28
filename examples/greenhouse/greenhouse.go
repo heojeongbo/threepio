@@ -15,7 +15,7 @@ type ValveRequest struct{ Percent int }
 type ValveResponse struct{ Percent int }
 
 var (
-	Temperature = threepio.Topic[Reading]{Name: "/greenhouse/temperature"}
-	DoorState   = threepio.Topic[Door]{Name: "/greenhouse/door", Retained: true}
-	SetValve    = threepio.Service[ValveRequest, ValveResponse]{Name: "/greenhouse/valve/set"}
+	Temperature = threepio.Topic[Reading]{Name: "greenhouse/temperature"}
+	DoorState   = threepio.Topic[Door]{Name: "greenhouse/door", Retained: true}
+	SetValve    = threepio.Procedure[ValveRequest, ValveResponse]{Name: "greenhouse/valve/set"}
 )

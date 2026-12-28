@@ -16,8 +16,9 @@ var (
 	// it twice is.
 	ErrNoAnswer = errors.New("no answer")
 
-	// ErrRefused says that the other side answered a request with an error. Only
-	// some transports can tell a caller that. On the others the caller gets
+	// ErrRefused says that the other side answered a request with an error. It may
+	// have done some of what it was asked for, or all of it, which only that error can
+	// say. Not every transport can tell a caller of one. On the others the caller gets
 	// [ErrNoAnswer].
 	ErrRefused = driver.ErrRefused
 
@@ -32,3 +33,18 @@ var (
 	// ErrClosed is why nothing can be used after [Node.Close].
 	ErrClosed = errors.New("the node is closed")
 )
+
+// reason is why somebody who waited for an answer gave up. It matches whatever the
+// error in it does, but for what becomes of a request. A program can end one because
+// of what another came to, and that says nothing about the one it ends.
+type reason struct{ error }
+
+func (r reason) Is(target error) bool {
+	switch target {
+	case ErrNotSent, ErrNoAnswer, ErrRefused:
+		return false
+	}
+	return errors.Is(r.error, target)
+}
+
+func (r reason) As(target any) bool { return errors.As(r.error, target) }

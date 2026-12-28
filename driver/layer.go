@@ -8,6 +8,10 @@ import (
 // Layer is a [Driver] in front of another one. It implements the operations it
 // changes and leaves the rest to Next, whose own are found through it: see
 // [Find].
+//
+// So a layer that is there to keep something from happening has to implement every
+// operation that does it, and to be looked at again when this package gets another.
+// What it does not know of goes past it.
 type Layer interface {
 	Driver
 

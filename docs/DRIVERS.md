@@ -30,6 +30,9 @@ sequenceDiagram
     and
         D->>N: Handle(ctx, req, answer), for each request
         N->>D: answer(ctx, res, err)
+    and
+        D->>N: Fail(err), when nothing arrives any more
+        D->>N: Recover(), when it does again
     end
     N->>D: Close()
 ```
@@ -43,11 +46,11 @@ a driver implements those its transport can honour:
 |---|---|
 | `driver.Publisher` | sending messages on a topic |
 | `driver.Subscriber` | receiving the messages of a topic |
-| `driver.Caller` | sending requests to a service, and matching the answers |
-| `driver.Server` | answering the requests to a service |
+| `driver.Caller` | sending requests to a procedure, and matching the answers |
+| `driver.Server` | answering the requests to a procedure |
 
 UDP moves datagrams, so ours has topics. Nothing about it pairs an answer with a
-request, so it has no services, and a program that declares one hears that from
+request, so it has no procedures, and a program that declares one hears that from
 `Open`.
 
 ```go
@@ -58,7 +61,12 @@ var (
 
 // New returns a driver that sends to peer and receives on conn, which it closes.
 func New(conn net.PacketConn, peer net.Addr) driver.Driver {
-	return &udp{conn: conn, peer: peer, subs: map[*subscription]struct{}{}}
+	return &udp{
+		conn:    conn,
+		peer:    peer,
+		writing: make(chan struct{}, 1),
+		subs:    map[*subscription]struct{}{},
+	}
 }
 ```
 
@@ -66,7 +74,7 @@ It is given its socket rather than an address. Whoever makes the driver knows ho
 to connect, and a test can hand it something else.
 
 What a driver is given in return, a `driver.Sink` for each subscription and a
-`driver.Handler` for each service, comes from the package. A driver only calls
+`driver.Handler` for each procedure, comes from the package. A driver only calls
 them.
 
 ## Refuse what it cannot honour
@@ -91,22 +99,58 @@ func (d *udp) DeclarePublisher(ep driver.Endpoint) (driver.Send, error) {
 	if ep.Retained {
 		return nil, errRetained
 	}
-	return func(_ context.Context, v any) error {
+	return func(ctx context.Context, v any) error {
 		message, err := driver.JSON.Marshal(v)
 		if err != nil {
 			return fmt.Errorf("%w: encode the message: %w", driver.ErrNotSent, err)
 		}
 		// It cannot fail: a string and valid JSON.
 		data, _ := json.Marshal(packet{Topic: ep.Name, Message: message})
-		_, err = d.conn.WriteTo(data, d.peer)
-		return err
+		return d.write(ctx, data)
 	}, nil
 }
 ```
 
 `ErrNotSent` is a promise that nobody gets the message, now or later, which
 entitles the program to send again. One that could not be encoded certainly did
-not leave. A failed write is not as clear, so its error is passed on as it is.
+not leave.
+
+A `Send` gives up when `ctx` ends, whatever it waits for. The node ends every `ctx` as it
+closes, and then waits for each `Send` to return, so one that does not would keep the
+program from ending. A write to a socket knows nothing of a `ctx`, only of a deadline:
+
+```go
+func (d *udp) write(ctx context.Context, data []byte) error {
+	select {
+	case d.writing <- struct{}{}:
+		defer func() { <-d.writing }()
+	case <-ctx.Done():
+		return fmt.Errorf("%w: %w", driver.ErrNotSent, ctx.Err())
+	}
+
+	over := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(over)
+		_ = d.conn.SetWriteDeadline(time.Now())
+	})
+	_, err := d.conn.WriteTo(data, d.peer)
+	if !stop() {
+		<-over
+		_ = d.conn.SetWriteDeadline(time.Time{}) // the next one has a ctx of its own
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) { // a datagram leaves as a whole or not at all
+		return fmt.Errorf("%w: %w", driver.ErrNotSent, cmp.Or(ctx.Err(), err))
+	}
+	return err
+}
+```
+
+The deadline is that of the socket, and not of one write. So they take turns, and each
+clears what its `ctx` has left behind. Otherwise one that is given up would take others
+along that nobody has given up.
+
+A write that failed for any other reason may have left or not, so its error is passed
+on as it is.
 
 ## Receive
 
@@ -153,29 +197,29 @@ name for which `driver.IsPattern` holds.
 
 ## Answer requests
 
-UDP has no services, so this is from package [`memory`](../memory/memory.go). A
-request goes to the `driver.Handler` that was declared for its service, along
+UDP has no procedures, so this is from package [`memory`](../memory/memory.go). A
+request goes to the `driver.Handler` that was declared for its procedure, along
 with the function that answers it:
 
 ```go
 s.conn.calls.Go(func() {
-	req := driver.Encoded{Topic: service, Data: data, Codec: n.codec}
+	req := driver.Encoded{Topic: procedure, Data: data, Codec: n.codec}
 	s.h.Handle(context.Background(), req, func(_ context.Context, res any, err error) error {
 		if err != nil {
-			c <- refusal(err)
-			return nil
+			return reply(refusal(err))
 		}
 		encoded, err := n.codec.Marshal(res)
 		if err != nil {
-			c <- refusal(err)
-			return fmt.Errorf("encode the response: %w", err)
+			return errors.Join(fmt.Errorf("encode the response: %w", err), reply(refusal(err)))
 		}
-		c <- answer{data: encoded}
-		return nil
+		return reply(answer{data: encoded})
 	})
 	clear(data)
 })
 ```
+
+Here `reply` hands the answer to whoever waits for it, or returns that there is no
+connection.
 
 `Handle` returns once the request has been answered, which can take the program a
 while. So it gets a goroutine of its own, and `Close` waits for all of those.
@@ -187,6 +231,9 @@ the program of one that did not get out, which nobody else would.
 Where the transport has no way to tell the caller of an error, send nothing: the
 caller gives up by itself. Do not send it an empty response, which looks like an
 answer.
+
+A response that cannot be encoded is such an error as well. The request has been acted
+on by then, so it is a refusal, and never `ErrNotSent`.
 
 ## Open and close
 
@@ -210,17 +257,37 @@ there is nothing else to take care of.
 A client library that sends in the background has: what it has taken may not have
 left when `Close` is called. Most of them have a flush or a drain for that.
 
-A transport with connections has more to do here. `Open` fails only for what
-waiting does not mend. A peer that is not there yet is no such thing, and neither
-is one that goes away later: the driver goes on connecting by itself, and the
-subscriptions that were made stay made. What is sent while there is no connection
-fails with `ErrNotSent`, and the driver reports the loss with `Sink.Fail` and
-`Handler.Fail`, since a program that only waits hears of it in no other way.
+## Lose the connection
+
+A transport with connections has more to do. `Open` fails only for what waiting does
+not mend. A peer that is not there yet is no such thing, and neither is one that goes
+away later: the driver goes on connecting by itself, and the subscriptions that were
+made stay made. What is sent while there is no connection fails with `ErrNotSent`.
 
 The last message of a retained topic is the exception. Often it is the only one,
 sent as the program starts. So `Send` takes it, and the driver keeps it and begins
 every connection with it, since the broker may have been started again and know
 nothing any more.
+
+A program that only waits hears nothing of all this, unless the driver says so: with
+`Fail`, to every sink and handler, when it notices that the connection is lost, and
+with `Recover` when it is back. That is once the broker has confirmed the
+subscription. The connection is there a moment sooner, and what is sent in between
+reaches nobody.
+
+The network in memory has no connection to lose, but behaves as if it had when a test
+asks for that. So this is what it comes to, once for each subscription:
+
+```go
+func (n *Network) connect(s *subscription) {
+	s.sink.Recover()
+	if s.ep.Retained {
+		for _, topic := range slices.Sorted(maps.Keys(n.kept)) {
+			n.deliver(s, topic, n.kept[topic])
+		}
+	}
+}
+```
 
 ## Check it
 
@@ -230,22 +297,30 @@ the driver, and what the transport can do:
 ```go
 drivertest.Suite[reading, struct{}, struct{}]{
 	Pair: func(t testing.TB) (a, b driver.Driver) {
-		x, y := listen(t), listen(t)
+		x, y = newSocket(listen(t)), newSocket(listen(t))
 		return udp.New(x, y.LocalAddr()), udp.New(y, x.LocalAddr())
 	},
 	Topic:   driver.Endpoint(temperature),
-	Pattern: driver.Endpoint{Name: "/{where}/temperature"},
+	Pattern: driver.Endpoint{Name: "{where}/temperature"},
 	Message: func(i int) *reading { return &reading{Celsius: float64(i)} },
-	Settle:  20 * time.Millisecond,
-	// No Retained and no Service: it has neither.
+	Interrupt: func(testing.TB, driver.Driver, driver.Driver) (mend func()) {
+		drainX, drainY := x.fill(), y.fill()
+		return func() { drainX(); drainY() }
+	},
+	Settle: 20 * time.Millisecond,
+	// No Retained and no Procedure: it has neither.
 }.Run(t)
 ```
 
 What is left empty is checked to be refused, or skipped where there is nothing to
-refuse. A transport that can lose its connection also sets `Interrupt`, which
-checks what no ordinary test gets to: that programs start and end without a
-connection, that a subscription and the last message of a retained topic outlive
-it, and that nothing is handled twice, or late.
+refuse.
+
+`Interrupt` breaks the connection, such as by restarting the broker, and checks what no
+ordinary test gets to: that programs start and end without a connection, that a
+subscription and the last message of a retained topic outlive it, that nothing is
+handled twice, or late, and that a program which is told of the loss is told of the end
+of it. UDP has no connection. What it has is a buffer that can be full, and a write
+that waits for room. So the sockets of the test have one too, which `Interrupt` fills.
 
 These are the mistakes it finds most easily, because they are the easy ones to
 make:
@@ -255,10 +330,17 @@ make:
   is sent meanwhile, unless they are told not to, and send it when the connection
   is back: a request from an hour ago, whose caller has long been told that it
   failed.
-- Waiting in `Send` until the connection is back, whatever the context says. The
-  program stands still meanwhile, and what leaves in the end is old.
+- Waiting in `Send` until the connection is back or there is room, whatever the context
+  says. The program stands still meanwhile, or cannot even close, and what leaves in the
+  end is old.
+- Looking at the context only as `Call` begins and while it waits for the answer.
+  Encoding takes its time too, and what was given up by then is not to be sent.
+- Returning `context.Cause(ctx)` where `ctx.Err()` is asked for. The cause is the
+  program's, and can be the `ErrNotSent` of another request.
 - Waiting for a connection in `Open`. Two programs that wait for each other never
   start.
+- Calling `Recover` when the client library says that it is connected, and not when
+  the broker has confirmed the subscription.
 - Disconnecting while the last message, or the last answer, is still on its way
   through the client library.
 - Numbering the requests from 1 again in every run. The answer to one of the last
@@ -276,11 +358,11 @@ make:
 
 ## How others call it
 
-| | A topic | `Retained` | A service |
+| | A topic | `Retained` | A procedure |
 |---|---|---|---|
-| ROS 2 | a topic, with a QoS that whoever makes the driver chooses per name | `TRANSIENT_LOCAL`, depth 1 | a service |
 | MQTT 5 | a topic | a retained message, sent again on every connection. One of no bytes means that the topic is to be forgotten | a request with a response topic and correlation data, at QoS 0, from a shared subscription |
 | NATS | a subject | the last message of each subject in a JetStream stream. Without JetStream, refuse it | request and reply, in a queue group |
+| ROS 2 | a topic, with a QoS that whoever makes the driver chooses per name | `TRANSIENT_LOCAL`, depth 1 | a service |
 | WebSocket | a name in each frame | the server keeps it | an id in each frame, to pair them |
 
 A shared subscription, or a queue group, has a broker give each request to one of

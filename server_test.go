@@ -21,13 +21,13 @@ import (
 const lastWord = time.Second
 
 func TestHandle(t *testing.T) {
-	t.Run("the program hears that it did not answer", func(t *testing.T) {
+	t.Run("the program hears that it did not answer, and that it does again", func(t *testing.T) {
 		x := require.New(t)
-		var failing log
+		var said log
 		a, b := newPair(t)
-		b.Hooks.Failing = failing.add
+		b.Hooks = said.trouble()
 		c := threepio.NewClient(a, setValve, time.Second)
-		wrong := threepio.NewClient(a, threepio.Service[[]string, valveResponse]{Name: setValve.Name}, time.Second)
+		wrong := threepio.NewClient(a, threepio.Procedure[[]string, valveResponse]{Name: setValve.Name}, time.Second)
 		threepio.Handle(b, setValve, func(ctx context.Context, req *valveRequest) (*valveResponse, error) {
 			switch {
 			case req.Percent < 0:
@@ -43,10 +43,15 @@ func TestHandle(t *testing.T) {
 			_, err := c.Call(t.Context(), &valveRequest{-1})
 			x.ErrorIs(err, threepio.ErrRefused)
 		}
-		x.Equal([]string{`threepio: serve "/greenhouse/valve/set": it is a valve, not a pump`}, failing.all(), "once")
+		const (
+			refused = `threepio: serve "greenhouse/valve/set": it is a valve, not a pump`
+			again   = "greenhouse/valve/set works again"
+		)
+		x.Equal([]string{refused}, said.all(), "once")
 
 		_, err := c.Call(t.Context(), &valveRequest{1})
 		x.NoError(err)
+		x.Equal([]string{refused, again}, said.all(), "before the caller has its answer")
 		_, err = c.Call(t.Context(), &valveRequest{101})
 		x.ErrorIs(err, threepio.ErrRefused)
 		x.ErrorContains(err, "the handler returned neither a response nor an error")
@@ -56,7 +61,7 @@ func TestHandle(t *testing.T) {
 		_, err = wrong.Call(t.Context(), &[]string{"open"})
 		x.ErrorIs(err, threepio.ErrRefused)
 		x.ErrorContains(err, "decode the request")
-		x.Len(failing.all(), 3)
+		x.Len(said.all(), 5)
 	})
 	t.Run("a request that arrives while the node opens waits for that", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
@@ -192,7 +197,7 @@ func TestHandle(t *testing.T) {
 			threepio.Handle(n, setValve, set, threepio.Optional())
 		}
 		open(t, n)
-		const why = `threepio: serve "/greenhouse/valve/set": fault`
+		const why = `threepio: serve "greenhouse/valve/set": fault`
 		x.Equal([]string{why, why}, unavailable.all(), "it has no handler yet that would be in the way")
 	})
 }
@@ -285,27 +290,7 @@ func TestHandle_Answer(t *testing.T) {
 		_, err := c.Call(t.Context(), &valveRequest{30})
 		x.NoError(err)
 		x.NoError(b.Close())
-		x.Equal([]string{`threepio: serve "/greenhouse/valve/set": answer: fault`}, failing.all())
-	})
-	t.Run("the program hears that no request arrives", func(t *testing.T) {
-		x := require.New(t)
-		var failing log
-		var h driver.Handler
-		c, b := serving(t, faulty.Driver{OnHandle: func(next driver.Handler) driver.Handler {
-			h = next
-			return next
-		}})
-		b.Hooks.Failing = failing.add
-		threepio.Handle(b, setValve, set)
-		open(t, b)
-
-		h.Fail(errFault)
-		h.Fail(errFault)
-		x.Equal([]string{`threepio: serve "/greenhouse/valve/set": fault`}, failing.all(), "once")
-		_, err := c.Call(t.Context(), &valveRequest{30})
-		x.NoError(err)
-		h.Fail(errFault)
-		x.Len(failing.all(), 2)
+		x.Equal([]string{`threepio: serve "greenhouse/valve/set": answer: fault`}, failing.all())
 	})
 	t.Run("the driver's context brings something along and ends nothing", func(t *testing.T) {
 		type trace struct{}
@@ -332,5 +317,114 @@ func TestHandle_Answer(t *testing.T) {
 		_, err := c.Call(t.Context(), &valveRequest{30})
 		x.NoError(err)
 		x.NoError(b.Close())
+	})
+}
+
+// What the program hears of requests that do not arrive, and answers that do not
+// get out.
+func TestHandle_Hooks(t *testing.T) {
+	const (
+		failing = `threepio: serve "greenhouse/valve/set": fault`
+		again   = "greenhouse/valve/set works again"
+	)
+	// serving returns a client of a handler, what the driver has to tell the handler's
+	// node, and what the program hears of it.
+	serving := func(t *testing.T, fn func(context.Context, *valveRequest) (*valveResponse, error)) (*threepio.Client[valveRequest, valveResponse], driver.Handler, *log) {
+		var h driver.Handler
+		net := memory.NewNetwork(driver.JSON)
+		a := newNode(t, net.Driver())
+		b := newNode(t, faulty.Driver{OnHandle: func(next driver.Handler) driver.Handler {
+			h = next
+			return next
+		}}.On(net.Driver()))
+		said := &log{}
+		b.Hooks = said.trouble()
+		c := threepio.NewClient(a, setValve, time.Hour)
+		threepio.Handle(b, setValve, fn)
+		open(t, a, b)
+		return c, h, said
+	}
+
+	t.Run("each is said once", func(t *testing.T) {
+		x := require.New(t)
+		_, h, said := serving(t, set)
+		h.Recover()
+		x.Empty(said.all(), "nothing was wrong")
+		for range 2 {
+			h.Fail(errFault)
+			h.Fail(errFault)
+			h.Recover()
+			h.Recover()
+		}
+		x.Equal([]string{failing, again, failing, again}, said.all())
+	})
+	t.Run("a request that comes and is answered says it as well", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			x := require.New(t)
+			c, h, said := serving(t, set)
+			h.Fail(errFault)
+			_, err := c.Call(t.Context(), &valveRequest{30})
+			x.NoError(err)
+			synctest.Wait()
+			x.Equal([]string{failing, again}, said.all())
+		})
+	})
+	t.Run("one from before does not", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			x := require.New(t)
+			c, h, said := serving(t, func(ctx context.Context, req *valveRequest) (*valveResponse, error) {
+				time.Sleep(time.Minute)
+				return set(ctx, req)
+			})
+			time.AfterFunc(time.Second, func() { h.Fail(errFault) })
+			_, err := c.Call(t.Context(), &valveRequest{30})
+			x.NoError(err)
+			synctest.Wait()
+			x.Equal([]string{failing}, said.all(), "nobody knows yet whether another one would come")
+			h.Recover()
+			x.Equal([]string{failing, again}, said.all())
+		})
+	})
+	t.Run("it works again when nothing is wrong any more", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			x := require.New(t)
+			c, h, said := serving(t, func(ctx context.Context, req *valveRequest) (*valveResponse, error) {
+				if req.Percent > 100 {
+					return nil, errFault
+				}
+				return set(ctx, req)
+			})
+			ask := func(percent int) {
+				_, _ = c.Call(t.Context(), &valveRequest{percent})
+				synctest.Wait()
+			}
+			ask(101)
+			h.Fail(errFault)
+			h.Recover()
+			x.Equal([]string{failing}, said.all(), "the handler still fails")
+			h.Fail(errFault)
+			ask(101)
+			x.Equal([]string{failing}, said.all(), "requests come again, and it fails them")
+			ask(1)
+			x.Equal([]string{failing, again}, said.all())
+		})
+	})
+	t.Run("they are heard in turn, whoever says them", func(t *testing.T) {
+		x := require.New(t)
+		_, h, said := serving(t, set)
+		var several sync.WaitGroup
+		for range 4 {
+			several.Go(func() {
+				for range 100 {
+					h.Fail(errFault)
+					h.Recover()
+				}
+			})
+		}
+		several.Wait()
+		x.Zero(len(said.all()) % 2)
+		for i, what := range said.all() {
+			x.Equal([]string{failing, again}[i%2], what)
+		}
 	})
 }

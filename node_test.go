@@ -12,6 +12,7 @@ import (
 	"github.com/heojeongbo/threepio"
 	"github.com/heojeongbo/threepio/driver"
 	"github.com/heojeongbo/threepio/internal/faulty"
+	"github.com/heojeongbo/threepio/memory"
 )
 
 var errFault = errors.New("fault")
@@ -75,10 +76,10 @@ func TestNode_Phases(t *testing.T) {
 		x.ErrorIs(err, threepio.ErrOpened)
 		_, err = s.Wait(t.Context(), time.Time{})
 		x.ErrorIs(err, threepio.ErrOpened)
-		x.Equal([]string{`threepio: subscribe "/greenhouse/temperature": the node has already been opened`}, unavailable.all())
+		x.Equal([]string{`threepio: subscribe "greenhouse/temperature": the node has already been opened`}, unavailable.all())
 
 		// It returns nothing that could say so.
-		x.PanicsWithError(`threepio: serve "/greenhouse/valve/set": the node has already been opened`,
+		x.PanicsWithError(`threepio: serve "greenhouse/valve/set": the node has already been opened`,
 			func() { threepio.Handle(n, setValve, set) })
 	})
 	t.Run("nothing can be declared after Close", func(t *testing.T) {
@@ -116,14 +117,18 @@ func TestNode_Open(t *testing.T) {
 		})
 		threepio.NewState(n, door, threepio.NeverStale)
 		threepio.NewState(n, temperature, 0)
-		threepio.NewState(n, threepio.Topic[position]{Name: "/greenhouse/window", Retained: true}, time.Second)
-		threepio.NewState(n, threepio.Topic[reading]{Name: "/{where}/temperature"}, time.Second)
-		threepio.NewPublisher(n, threepio.Topic[reading]{Name: "/{where}/temperature"})
+		threepio.NewState(n, threepio.Topic[position]{Name: "greenhouse/window", Retained: true}, time.Second)
+		threepio.NewState(n, threepio.Topic[reading]{Name: "{where}/temperature"}, time.Second)
+		threepio.NewPublisher(n, threepio.Topic[reading]{Name: "{where}/temperature"})
 		threepio.NewPublisher(n, threepio.Topic[reading]{})
 		threepio.NewPublisher(n, temperature, threepio.Every(time.Second))
+		retained := setValve
+		retained.Retained = true
 		threepio.NewClient(n, setValve, 0)
-		threepio.NewClient(n, setValve.Under("/{house}"), time.Second)
-		threepio.Handle(n, setValve.Under("/{house}"), set)
+		threepio.NewClient(n, retained, time.Second)
+		threepio.NewClient(n, setValve.Under("{house}"), time.Second)
+		threepio.Handle(n, retained, set)
+		threepio.Handle(n, setValve.Under("{house}"), set)
 		threepio.Handle[valveRequest, valveResponse](n, setValve, nil)
 		threepio.Handle(n, setValve, set)
 		threepio.Handle(n, setValve, set)
@@ -131,18 +136,20 @@ func TestNode_Open(t *testing.T) {
 
 		err := n.Open(t.Context())
 		x.ErrorIs(err, errFault)
-		x.EqualError(err, `threepio: subscribe "/greenhouse/door": fault
-threepio: subscribe "/greenhouse/temperature": staleAfter has to be more than nothing
-threepio: subscribe "/greenhouse/window": the last message of a retained topic may be of any age when it arrives, so only NeverStale is true of it
-threepio: subscribe "/{where}/temperature": a pattern stands for several names, and can only be read as a stream
-threepio: publish "/{where}/temperature": a pattern stands for several names, and can only be read as a stream
+		x.EqualError(err, `threepio: subscribe "greenhouse/door": fault
+threepio: subscribe "greenhouse/temperature": staleAfter has to be more than nothing
+threepio: subscribe "greenhouse/window": the last message of a retained topic may be of any age when it arrives, so only NeverStale is true of it
+threepio: subscribe "{where}/temperature": a pattern stands for several names, and can only be read as a stream
+threepio: publish "{where}/temperature": a pattern stands for several names, and can only be read as a stream
 threepio: publish "": it has no name
-threepio: publish "/greenhouse/temperature": only a topic that is read has a use for Every
-threepio: call "/greenhouse/valve/set": a call needs a timeout
-threepio: call "/{house}/greenhouse/valve/set": a pattern stands for several names, and can only be read as a stream
-threepio: serve "/{house}/greenhouse/valve/set": a pattern stands for several names, and can only be read as a stream
-threepio: serve "/greenhouse/valve/set": there is no handler
-threepio: serve "/greenhouse/valve/set": the node already has a handler for it`)
+threepio: publish "greenhouse/temperature": only a topic that is read has a use for Every
+threepio: call "greenhouse/valve/set": a call needs a timeout
+threepio: call "greenhouse/valve/set": a procedure has no last message to keep, so it cannot be Retained
+threepio: call "{house}/greenhouse/valve/set": a pattern stands for several names, and can only be read as a stream
+threepio: serve "greenhouse/valve/set": a procedure has no last message to keep, so it cannot be Retained
+threepio: serve "{house}/greenhouse/valve/set": a pattern stands for several names, and can only be read as a stream
+threepio: serve "greenhouse/valve/set": there is no handler
+threepio: serve "greenhouse/valve/set": the node already has a handler for it`)
 
 		x.NoError(fine.Err())
 		x.ErrorIs(fine.Send(t.Context(), &reading{}), threepio.ErrClosed)
@@ -166,9 +173,9 @@ threepio: serve "/greenhouse/valve/set": the node already has a handler for it`)
 		_, err := c.Call(t.Context(), &valveRequest{})
 		x.ErrorIs(err, errFault)
 		x.Equal([]string{
-			`threepio: subscribe "/greenhouse/temperature": fault`,
-			`threepio: publish "/greenhouse/temperature": fault`,
-			`threepio: call "/greenhouse/valve/set": fault`,
+			`threepio: subscribe "greenhouse/temperature": fault`,
+			`threepio: publish "greenhouse/temperature": fault`,
+			`threepio: call "greenhouse/valve/set": fault`,
 		}, unavailable.all())
 	})
 	t.Run("the program cannot do without what it declares wrongly", func(t *testing.T) {
@@ -176,17 +183,17 @@ threepio: serve "/greenhouse/valve/set": the node already has a handler for it`)
 		var unavailable log
 		n := newFaulty(t, faulty.Driver{})
 		n.Hooks.Unavailable = unavailable.add
-		threepio.NewStream(n, threepio.Topic[reading]{Name: "/greenhouse/{where"}, threepio.Optional())
+		threepio.NewStream(n, threepio.Topic[reading]{Name: "greenhouse/{where"}, threepio.Optional())
 		threepio.NewState(n, temperature, 0, threepio.Optional())
-		threepio.NewPublisher(n, temperature.Under("/{house}"), threepio.Optional())
+		threepio.NewPublisher(n, temperature.Under("{house}"), threepio.Optional())
 		threepio.NewClient(n, setValve, 0, threepio.Optional())
 		threepio.Handle[valveRequest, valveResponse](n, setValve, nil, threepio.Optional())
 
-		x.EqualError(n.Open(t.Context()), `threepio: subscribe "/greenhouse/{where": "{where" in it is neither a text nor a {word}
-threepio: subscribe "/greenhouse/temperature": staleAfter has to be more than nothing
-threepio: publish "/{house}/greenhouse/temperature": a pattern stands for several names, and can only be read as a stream
-threepio: call "/greenhouse/valve/set": a call needs a timeout
-threepio: serve "/greenhouse/valve/set": there is no handler`)
+		x.EqualError(n.Open(t.Context()), `threepio: subscribe "greenhouse/{where": "{where" in it is neither a text nor a {word}
+threepio: subscribe "greenhouse/temperature": staleAfter has to be more than nothing
+threepio: publish "{house}/greenhouse/temperature": a pattern stands for several names, and can only be read as a stream
+threepio: call "greenhouse/valve/set": a call needs a timeout
+threepio: serve "greenhouse/valve/set": there is no handler`)
 		x.Empty(unavailable.all(), "it is not the transport that lacks something")
 	})
 	t.Run("a hook set after the declarations hears of them, whatever Open comes to", func(t *testing.T) {
@@ -201,7 +208,7 @@ threepio: serve "/greenhouse/valve/set": there is no handler`)
 				threepio.NewState(n, temperature, time.Second, threepio.Optional())
 				n.Hooks.Unavailable = unavailable.add // as a main does that gets the program from a constructor
 				x.ErrorIs(n.Open(t.Context()), opens)
-				x.Equal([]string{`threepio: subscribe "/greenhouse/temperature": fault`}, unavailable.all())
+				x.Equal([]string{`threepio: subscribe "greenhouse/temperature": fault`}, unavailable.all())
 			})
 		}
 	})
@@ -234,7 +241,30 @@ threepio: serve "/greenhouse/valve/set": there is no handler`)
 		s := threepio.NewState(n, temperature, time.Second, threepio.Optional())
 		open(t, n)
 		x.ErrorIs(s.Err(), errFault)
-		x.Equal([]string{`threepio: subscribe "/greenhouse/temperature": fault`}, unavailable.all())
+		x.Equal([]string{`threepio: subscribe "greenhouse/temperature": fault`}, unavailable.all())
+	})
+	t.Run("what is still being declared is waited for, and works", func(t *testing.T) {
+		// What the topic has kept arrives while the node opens, and the race detector
+		// watches what it finds there.
+		x := require.New(t)
+		net := memory.NewNetwork(driver.JSON)
+		a := newNode(t, net.Driver())
+		p := threepio.NewPublisher(a, door)
+		open(t, a)
+		send(t, p, position{Open: true})
+
+		declaring := make(chan struct{})
+		b := newNode(t, faulty.Driver{OnDeclare: func(*driver.Endpoint) error {
+			close(declaring)
+			return nil
+		}}.On(net.Driver()))
+		declared := make(chan *threepio.State[position])
+		go func() { declared <- threepio.NewState(b, door, threepio.NeverStale) }()
+		<-declaring
+		open(t, b)
+		v, ok := (<-declared).Get()
+		x.True(ok)
+		x.Equal(&position{Open: true}, v)
 	})
 	t.Run("ctx bounds opening and nothing after it", func(t *testing.T) {
 		x := require.New(t)
@@ -335,7 +365,7 @@ func TestNode_Close(t *testing.T) {
 			x.NoError(n.Close())
 			err := <-sent
 			x.ErrorIs(err, threepio.ErrClosed)
-			x.EqualError(err, `threepio: publish "/greenhouse/temperature": the node is closed: context canceled`)
+			x.EqualError(err, `threepio: publish "greenhouse/temperature": the node is closed: context canceled`)
 		})
 	})
 	t.Run("it says what went wrong, every time", func(t *testing.T) {
@@ -356,7 +386,7 @@ func TestNode_Close(t *testing.T) {
 		err := n.Close()
 		x.ErrorIs(err, errStop)
 		x.ErrorIs(err, errClose)
-		x.ErrorContains(err, `threepio: subscribe "/greenhouse/temperature": stop`)
+		x.ErrorContains(err, `threepio: subscribe "greenhouse/temperature": stop`)
 		x.Equal(err, n.Close())
 	})
 	t.Run("a panic on the way does not keep it from closing", func(t *testing.T) {
@@ -399,7 +429,7 @@ func TestNode_Close(t *testing.T) {
 
 func TestNode_OnePerPeer(t *testing.T) {
 	// One program deals with many, each over a node of its own.
-	houses := []string{"/house/1", "/house/2", "/house/3"}
+	houses := []string{"house/1", "house/2", "house/3"}
 
 	t.Run("one that hangs holds up nobody else's, and closes by itself", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
@@ -422,19 +452,19 @@ func TestNode_OnePerPeer(t *testing.T) {
 
 			hung := make(chan error, 1)
 			go func() {
-				_, err := valve["/house/2"].Call(t.Context(), &valveRequest{1})
+				_, err := valve["house/2"].Call(t.Context(), &valveRequest{1})
 				hung <- err
 			}()
 			synctest.Wait()
-			for _, house := range []string{"/house/1", "/house/3"} {
+			for _, house := range []string{"house/1", "house/3"} {
 				res, err := valve[house].Call(t.Context(), &valveRequest{7})
 				x.NoError(err)
 				x.Equal(&valveResponse{7}, res)
 			}
 
-			x.NoError(screen["/house/2"].Close())
+			x.NoError(screen["house/2"].Close())
 			x.ErrorIs(<-hung, threepio.ErrClosed)
-			_, err := valve["/house/1"].Call(t.Context(), &valveRequest{7})
+			_, err := valve["house/1"].Call(t.Context(), &valveRequest{7})
 			x.NoError(err, "the others live on")
 		})
 	})
@@ -445,8 +475,8 @@ func TestNode_OnePerPeer(t *testing.T) {
 		for _, house := range houses {
 			sends = append(sends, threepio.NewPublisher(other, temperature.Under(house)))
 		}
-		of2 := threepio.NewState(screen, temperature.Under("/house/2"), time.Second)
-		all := threepio.NewStream(screen, temperature.Under("/house/{id}"))
+		of2 := threepio.NewState(screen, temperature.Under("house/2"), time.Second)
+		all := threepio.NewStream(screen, temperature.Under("house/{id}"))
 		open(t, screen, other)
 		s, err := all.Subscribe(len(houses))
 		x.NoError(err)

@@ -2,6 +2,7 @@ package threepio_test
 
 import (
 	"context"
+	"slices"
 	"sync"
 	"testing"
 
@@ -22,9 +23,9 @@ type valveRequest struct{ Percent int }
 type valveResponse struct{ Percent int }
 
 var (
-	temperature = threepio.Topic[reading]{Name: "/greenhouse/temperature"}
-	door        = threepio.Topic[position]{Name: "/greenhouse/door", Retained: true}
-	setValve    = threepio.Service[valveRequest, valveResponse]{Name: "/greenhouse/valve/set"}
+	temperature = threepio.Topic[reading]{Name: "greenhouse/temperature"}
+	door        = threepio.Topic[position]{Name: "greenhouse/door", Retained: true}
+	setValve    = threepio.Procedure[valveRequest, valveResponse]{Name: "greenhouse/valve/set"}
 )
 
 func set(_ context.Context, req *valveRequest) (*valveResponse, error) {
@@ -75,14 +76,23 @@ type log struct {
 	said []string
 }
 
-func (l *log) add(_ threepio.Endpoint, err error) {
+func (l *log) add(_ threepio.Endpoint, err error) { l.say(err.Error()) }
+
+func (l *log) recovered(ep threepio.Endpoint) { l.say(ep.Name + " works again") }
+
+// trouble returns the hooks that tell l what fails and what works again.
+func (l *log) trouble() threepio.Hooks {
+	return threepio.Hooks{Failing: l.add, Recovered: l.recovered}
+}
+
+func (l *log) say(what string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.said = append(l.said, err.Error())
+	l.said = append(l.said, what)
 }
 
 func (l *log) all() []string {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.said
+	return slices.Clone(l.said)
 }

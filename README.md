@@ -28,7 +28,7 @@ what it reads, sends, calls and serves, and is handed the rest:
 ```mermaid
 flowchart LR
     subgraph program["your program"]
-        contract["the contract<br/>Topic, Service"] --> uses["State, Stream, Publisher,<br/>Client, Handle"]
+        contract["the contract<br/>Topic, Procedure"] --> uses["State, Stream, Publisher,<br/>Client, Handle"]
     end
     uses --> node["Node"] --> boundary{{"driver.Driver"}}
     boundary --> memory["memory<br/>for tests"]
@@ -46,11 +46,15 @@ program that shares it:
 
 ```go
 var (
-	Temperature = threepio.Topic[Reading]{Name: "/greenhouse/temperature"}
-	DoorState   = threepio.Topic[Door]{Name: "/greenhouse/door", Retained: true}
-	SetValve    = threepio.Service[ValveRequest, ValveResponse]{Name: "/greenhouse/valve/set"}
+	Temperature = threepio.Topic[Reading]{Name: "greenhouse/temperature"}
+	DoorState   = threepio.Topic[Door]{Name: "greenhouse/door", Retained: true}
+	SetValve    = threepio.Procedure[ValveRequest, ValveResponse]{Name: "greenhouse/valve/set"}
 )
 ```
+
+Sharing the variable is also what makes two programs agree on the type. Where they
+cannot, only the transport sees both of them: name the message in `Type`, for a
+transport that compares it, or use a codec that refuses what does not fit.
 
 **The program is given its transport.** It declares what it needs, and `Open`
 fails if any of it cannot be had:
@@ -106,8 +110,8 @@ The whole of it is in [`examples`](examples).
 | reads back what it changed | the same | `Wait`: the newest message that arrived after a given time |
 | handles every message | `NewStream(n, topic)` | `Subscribe`: a queue of its own, for as long as it reads |
 | sends | `NewPublisher(n, topic)` | `Send` |
-| asks others for something | `NewClient(n, service, timeout)` | `Call` |
-| does something for others | `Handle(n, service, fn)` | |
+| asks others for something | `NewClient(n, procedure, timeout)` | `Call` |
+| does something for others | `Handle(n, procedure, fn)` | |
 
 `Optional()` lets the program run where the transport does not have an endpoint,
 and `Every(d)` says how often a new message is enough.
@@ -121,11 +125,53 @@ failed, so it is the first thing its error says:
 |---|---|---|
 | `ErrNotSent` | nobody got it, and nobody will | repeats nothing |
 | `ErrNoAnswer` | it left, and nobody knows what became of it | may do it twice |
-| `ErrRefused` | the other side said no | gets the same answer, most likely |
+| `ErrRefused` | the other side answered with an error, and may have done part of it | depends on what that error says |
+
+An error is never two of these. When a program gives up on one request because another
+has failed, the error of the other is in the text, and does not count as what became of
+this one.
 
 No request is ever sent again behind the program's back. None is kept either,
 for when there is somebody to take it: a valve that opens an hour after somebody
 gave up on it is worse than one that does not.
+
+## What goes wrong by itself
+
+An error goes to whoever called. What goes wrong without anybody having called, such
+as a message that cannot be decoded, a handler that fails or a connection that is
+lost, is told to the node's `Hooks`:
+
+```go
+n.Hooks = threepio.Hooks{
+	Failing:   func(_ threepio.Endpoint, err error) { fmt.Println(err) },
+	Recovered: func(ep threepio.Endpoint) { fmt.Println(ep.Name, "works again") },
+}
+```
+
+It is said once that an endpoint has begun to fail, however often it does, and once
+that it works again. Of a pattern that is said for each topic by its own name, so one
+broken sender among many is named and does not drown out the rest. `Unavailable` names
+what is `Optional` and not there. That is enough for a log or a gauge. To see every
+message, put [a layer](docs/DRIVERS.md#a-layer-in-front-of-a-driver) in front of the
+driver.
+
+## Whose a message is
+
+Messages are decoded once and not copied, so it matters who may change what:
+
+| | |
+|---|---|
+| what `Send` and `Call` are given | is the caller's again when they return |
+| what `Call` returns, and the request a handler is given | is theirs: nobody else has it |
+| the response a handler returns | is read once more, to send it, so it must not go on changing |
+| what `Get`, `Last`, `Wait` and a `Subscription` give | is shared by everybody who reads the topic |
+
+A shared one is copied by whoever wants to change it:
+
+```go
+corrected := *now // a slice, a map or a pointer in it would need a copy of its own
+corrected.Celsius -= 0.5
+```
 
 ## Transports
 
@@ -133,7 +179,7 @@ gave up on it is worse than one that does not.
 |---|---|
 | [`memory`](memory) | stays within the process: for tests, and for running without the other side |
 | [`examples/udp`](examples/udp) | topics in UDP datagrams, to learn from |
-| `threepio.Mux` | several as one: each endpoint belongs to one of them, for a program that is part here and part there |
+| `threepio.Mux` | several as one: each endpoint, and so each pattern, belongs to one of them, for a program that is part here and part there |
 
 A driver for the transport you have is yours to write, next to whatever knows
 that transport. It connects and disconnects, and implements what the transport
@@ -141,7 +187,9 @@ can do out of publish, subscribe, call and serve. A program that declares
 anything else is told so when it opens. [`docs/DRIVERS.md`](docs/DRIVERS.md)
 walks through one, and package [`drivertest`](drivertest) checks it: the order of
 messages, what happens around closing, whether a slow handler holds anybody up,
-what becomes of a lost connection, and a good many things more.
+what becomes of a lost connection, and a good many things more. Drivers for MQTT 5,
+NATS and ROS 2 have been written against it, outside of this repository, and pass:
+the first two with a broker that is killed and started again.
 
 ## Many at once
 
@@ -153,8 +201,8 @@ Where they share a transport, each has the same endpoints under a name of its
 own, and a pattern reads them all:
 
 ```go
-north := threepio.NewPublisher(n, greenhouse.Temperature.Under("/house/north"))
-all := threepio.NewStream(n, greenhouse.Temperature.Under("/house/{name}"))
+north := threepio.NewPublisher(n, greenhouse.Temperature.Under("house/north"))
+all := threepio.NewStream(n, greenhouse.Temperature.Under("house/{name}"))
 ```
 
 ## What holds on every transport
@@ -165,17 +213,23 @@ all := threepio.NewStream(n, greenhouse.Temperature.Under("/house/{name}"))
 - **No reader holds up another.** One that falls behind loses the oldest
   messages of its own queue, and can ask how many.
 - **Current, or not there.** `Get` never returns a message older than the program
-  said it may be.
+  said it may be, counted from when it arrived, by the program's own clock. How old
+  it was by then only its sender can say: have it put the time in the message, and
+  ask `Last`. A connection that is lost takes nothing back. What is there stays until
+  it is too old, and with `NeverStale` for good, so listen to
+  [`Hooks`](#what-goes-wrong-by-itself) where that matters.
 - **No more than asked for.** With `Every`, a reader gets the newest message that
   often, however many the transport delivers.
 - **A last message is not lost.** Whoever subscribes to a retained topic late
   hears it, even if it was sent before there was a connection, or if the broker
   has been started again since.
-- **Decoded once.** However many subscribe to a `State` or a `Stream`, they share
-  each message. Do not change it.
+- **Decoded once.** However many subscribe to a `State` or a `Stream`, they
+  [share](#whose-a-message-is) each message. Whoever needs both the newest message and
+  every one has them from one `State`, with its `Subscribe`.
 - **Nothing after Close, and nothing lost by it.** When `Close` returns, every
   send, call and handler has too, what they sent is out, and nothing of the node
-  is running.
+  is running. It waits for a handler for as long as that takes, unless the program
+  [leaves without it](docs/ARCHITECTURE.md#closing).
 
 ## What it leaves out
 
@@ -213,14 +267,15 @@ $ docker buildx bake test
 ```
 
 CI runs that container on `linux/amd64` and `linux/arm64`. The documents are part
-of the test: every block of Go is a passage of a file that is compiled and run,
-and what a diagram calls or a link leads to has to be there.
+of the test: every block of Go is a passage of a file that is compiled and run, and
+what a diagram calls, or a link leads to, has to be there.
 
 ## Reading further
 
 | | |
 |---|---|
-| [`docs/DESIGN.md`](docs/DESIGN.md) | how it is put together and why, which patterns are where, and what was decided against |
+| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | how it works inside: the parts, what happens when, locks, memory, and who sees to each promise |
+| [`docs/DESIGN.md`](docs/DESIGN.md) | why it is like that: the ideas, the patterns, and what was decided against |
 | [`docs/EXTENSIBILITY.md`](docs/EXTENSIBILITY.md) | what can be added, what that touches, and how it was kept at that |
 | [`docs/DRIVERS.md`](docs/DRIVERS.md) | writing a driver, and layers in front of one |
 | [`CHANGELOG.md`](CHANGELOG.md) | what changed |

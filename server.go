@@ -15,7 +15,7 @@ var (
 	errNoResponse = errors.New("the handler returned neither a response nor an error")
 )
 
-// Handle declares that the program answers the requests to s with fn, from
+// Handle declares that the program answers the requests to p with fn, from
 // [Node.Open] until [Node.Close]. Like any other endpoint that cannot be used,
 // one that cannot be served is in the error of Open. After Open there is no such
 // error to come, and Handle panics.
@@ -26,29 +26,30 @@ var (
 //
 // An error says that there is no answer. A transport that can tells the caller
 // so, and on one that cannot the caller waits until it gives up, so a refusal
-// the caller should hear about belongs in the response. [Hooks.Failing] is told
-// either way.
+// the caller should hear about belongs in the response. A response that cannot be
+// encoded is such an error too, although fn has done its work by then.
+// [Hooks.Failing] is told either way.
 //
-// Where several programs handle the same service, it is up to the transport
-// whether a request goes to one of them or to all.
-func Handle[Req, Res any](n *Node, s Service[Req, Res], fn func(ctx context.Context, req *Req) (*Res, error), opts ...Option) {
-	check := func(e *endpoint) error {
+// A request is never handled twice by one program. Where several handle the same
+// procedure, it is up to the transport whether it goes to one of them or to all.
+func Handle[Req, Res any](n *Node, p Procedure[Req, Res], fn func(ctx context.Context, req *Req) (*Res, error), opts ...Option) {
+	s := &server[Req, Res]{endpoint: newEndpoint(n, "serve", Endpoint(p), opts), fn: fn}
+	s.declare(func() error {
 		switch {
 		case fn == nil:
 			return errNoHandler
-		case slices.Contains(n.served, s.Name):
+		case slices.Contains(n.served, p.Name):
 			return errServed
 		}
-		return e.unread()
-	}
-	e := n.declare("serve", Endpoint(s), opts, check, func(e *endpoint) error {
-		if err := driver.DeclareServer(n.d, e.ep, &server[Req, Res]{endpoint: e, fn: fn}); err != nil {
+		return s.procedure()
+	}, func() error {
+		if err := driver.DeclareServer(n.d, s.ep, s); err != nil {
 			return err
 		}
-		n.served = append(n.served, s.Name)
+		n.served = append(n.served, p.Name)
 		return nil
 	})
-	if err := e.Err(); errors.Is(err, ErrOpened) {
+	if err := s.Err(); errors.Is(err, ErrOpened) {
 		panic(err)
 	}
 }
@@ -62,6 +63,7 @@ type server[Req, Res any] struct {
 // Handle implements [driver.Handler]. The node counts it until the answer is out,
 // and only then closes the driver.
 func (s *server[Req, Res]) Handle(ctx context.Context, req driver.Message, answer driver.Answer) {
+	lost := s.lost.Load()
 	select {
 	case <-s.n.ready:
 	case <-s.n.ctx.Done():
@@ -70,21 +72,29 @@ func (s *server[Req, Res]) Handle(ctx context.Context, req driver.Message, answe
 	res, err := any(nil), s.n.enter()
 	if err == nil {
 		defer s.n.busy.Done()
+		// Before the answer, since whoever gets that may ask for something else next.
 		if res, err = s.handle(ctx, req); err == nil {
-			s.works()
+			s.works(&s.wrong, s.wrong.Load())
 		} else {
-			s.fails(err)
+			s.fails(&s.wrong, err)
 		}
 	}
 	ctx, cancel := s.n.outlast(ctx)
 	defer cancel()
 	if err := answer(ctx, res, err); err != nil {
-		s.fails(fmt.Errorf("answer: %w", err))
+		s.fails(&s.lost, fmt.Errorf("answer: %w", err))
+		return
 	}
+	// A request has come and its answer has left, so what was wrong when it came is
+	// over. That says nothing about what has gone wrong since.
+	s.works(&s.lost, lost)
 }
 
 // Fail implements [driver.Handler].
-func (s *server[Req, Res]) Fail(err error) { s.fails(err) }
+func (s *server[Req, Res]) Fail(err error) { s.fails(&s.lost, err) }
+
+// Recover implements [driver.Handler].
+func (s *server[Req, Res]) Recover() { s.works(&s.lost, s.lost.Load()) }
 
 // handle has fn answer one request. res is nil if there is an error.
 func (s *server[Req, Res]) handle(ctx context.Context, m driver.Message) (res any, err error) {

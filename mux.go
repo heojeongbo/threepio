@@ -24,6 +24,9 @@ type Route struct {
 // sent on another transport because the one it belongs to failed: whoever is on
 // the other side of both would act on it twice.
 //
+// A pattern is one endpoint too, and reads the topics of one driver. For topics that
+// are spread over several, read each with a pattern that belongs to it.
+//
 // Each driver appears once. Opening opens them all, and fails if one does.
 func Mux(fallback driver.Driver, routes ...Route) driver.Driver {
 	return &mux{fallback: fallback, routes: routes}

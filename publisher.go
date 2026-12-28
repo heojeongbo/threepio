@@ -14,9 +14,9 @@ type Publisher[T any] struct {
 
 // NewPublisher declares that the program sends on t.
 func NewPublisher[T any](n *Node, t Topic[T], opts ...Option) *Publisher[T] {
-	p := &Publisher[T]{}
-	p.endpoint = n.declare("publish", Endpoint(t), opts, (*endpoint).unread, func(e *endpoint) (err error) {
-		p.publish, err = driver.DeclarePublisher(n.d, e.ep)
+	p := &Publisher[T]{endpoint: newEndpoint(n, "publish", Endpoint(t), opts)}
+	p.declare(p.unread, func() (err error) {
+		p.publish, err = driver.DeclarePublisher(n.d, p.ep)
 		return err
 	})
 	return p

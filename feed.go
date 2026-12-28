@@ -27,6 +27,12 @@ type feed[T any] struct {
 	gate sync.Mutex
 	stop func() error // nil while nothing is received
 
+	// garbled has the topics that a pattern has found and whose last message could not
+	// be decoded, by name. For the hooks each is an endpoint of its own, since one says
+	// nothing about the others. It is nil unless the name is a pattern, and only
+	// Deliver uses it.
+	garbled map[string]*endpoint
+
 	// newest is written under mu and read without it, so that reading the state
 	// of something waits for nobody.
 	newest atomic.Pointer[Message[T]]
@@ -36,30 +42,32 @@ type feed[T any] struct {
 	kept  map[string]*Message[T] // the newest under each name, if the topic is retained
 	next  chan struct{}          // closed by the next message, if anybody waits for it
 	subs  map[*Subscription[T]]struct{}
-	paces map[string]*pace[T] // by name, if there is an Every to keep
+	pacer *pacer[T] // between the messages and subs
 }
 
-// pace is how far one topic is with what the program wants of it.
-type pace[T any] struct {
-	due     time.Time   // when the next message is, going by Every
-	waiting *Message[T] // the newest that came too soon for that
-}
-
-func newFeed[T any](n *Node, t Topic[T], always bool, opts []Option, check func(e *endpoint) error) *feed[T] {
+func newFeed[T any](n *Node, t Topic[T], always bool, opts []Option) *feed[T] {
 	f := &feed[T]{
-		always: always,
-		kept:   map[string]*Message[T]{},
-		subs:   map[*Subscription[T]]struct{}{},
-		paces:  map[string]*pace[T]{},
+		endpoint: newEndpoint(n, "subscribe", Endpoint(t), opts),
+		always:   always,
+		kept:     map[string]*Message[T]{},
+		subs:     map[*Subscription[T]]struct{}{},
 	}
-	f.endpoint = n.declare("subscribe", Endpoint(t), opts, check, func(e *endpoint) (err error) {
-		if f.receive, err = driver.DeclareSubscriber(n.d, e.ep, e.reading); err != nil {
+	f.pacer = newPacer(f.reading.Every, &f.mu, f.hand)
+	if driver.IsPattern(t.Name) {
+		f.garbled = map[string]*endpoint{}
+	}
+	return f
+}
+
+// declare declares the topic, for the node to open and close the feed.
+func (f *feed[T]) declare(check func() error) {
+	f.endpoint.declare(check, func() (err error) {
+		if f.receive, err = driver.DeclareSubscriber(f.n.d, f.ep, f.reading); err != nil {
 			return err
 		}
-		n.feeds = append(n.feeds, f)
+		f.n.feeds = append(f.n.feeds, f)
 		return nil
 	})
-	return f
 }
 
 // open starts receiving, if the feed always does.
@@ -89,31 +97,40 @@ func (f *feed[T]) close() error {
 }
 
 // start starts receiving, unless that is under way. gate is held.
-func (f *feed[T]) start() (err error) {
-	if f.stop == nil {
-		f.stop, err = f.receive(sink[T]{f})
+func (f *feed[T]) start() error {
+	if f.stop != nil {
+		return nil
 	}
-	return err
+	stop, err := f.receive(sink[T]{f})
+	if err != nil {
+		f.forget() // something may have arrived before it failed
+		return err
+	}
+	f.stop = stop
+	return nil
 }
 
-// halt stops receiving, if that is under way, and forgets what was received.
-// gate is held.
+// halt stops receiving, if that is under way. gate is held.
 func (f *feed[T]) halt() error {
 	if f.stop == nil {
 		return nil
 	}
 	err := f.stop()
 	f.stop = nil
-
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.newest.Store(nil)
-	clear(f.kept)
-	clear(f.paces)
+	f.forget()
 	if err != nil {
 		return f.wrap(err)
 	}
 	return nil
+}
+
+// forget drops what was received, once nothing is any more.
+func (f *feed[T]) forget() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.newest.Store(nil)
+	clear(f.kept)
+	f.pacer.forget()
 }
 
 func (f *feed[T]) subscribe(buffer int) (*Subscription[T], error) {
@@ -162,6 +179,9 @@ func (f *feed[T]) unsubscribe(s *Subscription[T]) error {
 		f.end(s)
 	}
 	idle := len(f.subs) == 0
+	if idle {
+		f.pacer.forget() // whoever subscribes next has not read anything just now
+	}
 	f.mu.Unlock()
 
 	if live && idle && !f.always {
@@ -197,12 +217,13 @@ type sink[T any] struct{ f *feed[T] }
 // it, and hands the value over without waiting for anybody who reads it.
 func (s sink[T]) Deliver(m driver.Message) {
 	f := s.f
+	f.works(&f.lost, f.lost.Load())
 	msg := &Message[T]{Value: new(T), Name: m.Name(), At: time.Now()}
-	if err := m.Decode(msg.Value); err != nil {
-		f.fails(fmt.Errorf("decode the message: %w", err))
+	err := m.Decode(msg.Value)
+	f.decoded(msg.Name, err)
+	if err != nil {
 		return
 	}
-	f.works()
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -219,59 +240,46 @@ func (s sink[T]) Deliver(m driver.Message) {
 		close(f.next)
 		f.next = nil
 	}
-	f.hand(msg)
+	if len(f.subs) > 0 {
+		f.pacer.take(msg)
+	}
+}
+
+// decoded has the hooks hear what decoding a message on topic has come to, if that is
+// news.
+func (f *feed[T]) decoded(topic string, err error) {
+	e := f.endpoint
+	if f.garbled != nil {
+		e = f.garbled[topic]
+		if err == nil {
+			delete(f.garbled, topic)
+		} else if e == nil {
+			ep := f.ep
+			ep.Name = topic
+			e = newEndpoint(f.n, f.op, ep, nil)
+			f.garbled[topic] = e
+		}
+	}
+	switch {
+	case err != nil:
+		e.fails(&e.wrong, fmt.Errorf("decode the message: %w", err))
+	case e != nil:
+		e.works(&e.wrong, e.wrong.Load())
+	}
 }
 
 // Fail implements [driver.Sink].
-func (s sink[T]) Fail(err error) { s.f.fails(err) }
+func (s sink[T]) Fail(err error) { s.f.fails(&s.f.lost, err) }
 
-// hand queues m for everybody who subscribed before it arrived, or has it wait if
-// the program does not want it yet. mu is held.
+// Recover implements [driver.Sink].
+func (s sink[T]) Recover() { s.f.works(&s.f.lost, s.f.lost.Load()) }
+
+// hand queues m for everybody who subscribed before it arrived. mu is held.
 func (f *feed[T]) hand(m *Message[T]) {
-	if len(f.subs) == 0 || f.reading.Every > 0 && f.early(m) {
-		return
-	}
 	for s := range f.subs {
 		if m.At.After(s.since) {
 			s.push(m)
 		}
-	}
-}
-
-// early reports whether m has come too soon after the last one that was handed
-// out. If so it waits, in place of any other that does. mu is held.
-func (f *feed[T]) early(m *Message[T]) bool {
-	p := f.paces[m.Name]
-	if p == nil {
-		p = &pace[T]{}
-		f.paces[m.Name] = p
-	}
-	if p.waiting != nil {
-		p.waiting = m
-		return true
-	}
-	// What is sent just as often as it is wanted comes a little sooner or later than
-	// it is due, and is not to wait for that.
-	now := time.Now()
-	if from := p.due.Add(-f.reading.Every / 2); now.Before(from) {
-		p.waiting = m
-		time.AfterFunc(from.Sub(now), func() { f.resume(p) })
-		return true
-	}
-	if p.due.Before(now) {
-		p.due = now
-	}
-	p.due = p.due.Add(f.reading.Every)
-	return false
-}
-
-// resume hands out what has waited, unless receiving has been stopped meanwhile.
-func (f *feed[T]) resume(p *pace[T]) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if m := p.waiting; f.paces[m.Name] == p {
-		p.waiting = nil
-		f.hand(m)
 	}
 }
 

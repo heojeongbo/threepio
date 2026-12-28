@@ -11,7 +11,7 @@
 // can do beyond that is said by also implementing any of [Publisher],
 // [Subscriber], [Caller] and [Server]. An operation a driver does not implement
 // is refused where a program declares it, so a transport with no notion of a
-// service is a complete driver without one.
+// procedure is a complete driver without one.
 //
 // # What a driver can rely on
 //
@@ -33,8 +33,9 @@
 //     [errors.ErrUnsupported]. An endpoint that is accepted and then quietly
 //     treated as something less is the failure this package exists to prevent.
 //   - Report [ErrNotSent] only when it is certain. See there.
-//   - Never have a request handled twice: neither send it again, nor let a
-//     broker deliver it again. The other side may have acted on the first.
+//   - Never have a program handle a request twice: neither send it again, nor let a
+//     broker deliver it again. The other side may have acted on the first. That
+//     several programs serve a procedure is another matter, see [Server].
 //   - Hold back neither a request nor a message of a topic that is not retained
 //     while there is nobody to take it. The other side acts on one when it
 //     arrives, not when it was made, so one that would be late is given up as
@@ -44,9 +45,11 @@
 //     must not delay what is sent to the rest.
 //   - Reconnect by itself, and keep every subscription across it. A program sees
 //     a lost connection as silence and as failed sends, never as a subscription
-//     that has to be made again. A driver that notices one also reports it with
-//     [Sink.Fail] and [Handler.Fail], for a program that only waits hears of it in
-//     no other way.
+//     that has to be made again.
+//   - Say so with [Sink.Fail] and [Handler.Fail] when there is no connection,
+//     whether it was lost or has yet to be made, as soon as it notices, and with
+//     [Sink.Recover] and [Handler.Recover] when there is one. A program that only
+//     waits hears of either in no other way.
 //   - Keep the last message of a retained topic across it too. [Send] takes one
 //     while there is no connection, a broker that has forgotten it is given it
 //     again, and a subscription that missed it hears it. A program sends one
@@ -59,11 +62,11 @@ import (
 )
 
 // Endpoint is something programs exchange messages over: a topic, which carries
-// messages from whoever publishes to whoever subscribes, or a service, which
+// messages from whoever publishes to whoever subscribes, or a procedure, which
 // answers requests. Both ends declare the same Endpoint.
 type Endpoint struct {
 	// Name is what the endpoint is called on the transport, such as
-	// "/greenhouse/temperature".
+	// "greenhouse/temperature".
 	//
 	// The name of a topic that is only read may be a pattern. See [Match].
 	Name string
@@ -75,8 +78,8 @@ type Endpoint struct {
 
 	// Retained says the topic keeps its last message for whoever subscribes
 	// later. It belongs on a topic published only when something changes, where
-	// a late subscriber would otherwise hear nothing until the next change. It
-	// means nothing for a service.
+	// a late subscriber would otherwise hear nothing until the next change. A
+	// procedure has no last message, and package threepio refuses one that says so.
 	//
 	// It is meant for a topic with one publisher, for as long as that is there.
 	// Which message is the last one of several publishers, and whether it
@@ -140,7 +143,8 @@ type Subscriber interface {
 // Neither waits for the other side: starting works while the connection is
 // down, and takes effect once it is back. s may be called before Receive
 // returns. Once stop has returned it is not called again, and a call in progress
-// has been waited for.
+// has been waited for. The same holds once Receive has returned an error, which
+// leaves nothing to stop.
 type Receive func(s Sink) (stop func() error, err error)
 
 // Sink takes what a subscription receives. It is called by one goroutine at a
@@ -154,11 +158,16 @@ type Sink interface {
 	// Fail reports that receiving has gone wrong. The subscription lives on, and
 	// the next Deliver says that it works again.
 	Fail(err error)
+
+	// Recover reports the same without a message, which may be long in coming: what
+	// is sent from now on arrives. So it is for when the subscription is in place
+	// again, and not only the connection. It may also be called if nothing has failed.
+	Recover()
 }
 
 // Message is a message as it came off the transport.
 type Message interface {
-	// Name is the topic or service it arrived on, which for a pattern is the
+	// Name is the topic or procedure it arrived on, which for a pattern is the
 	// name that matched.
 	Name() string
 
@@ -167,7 +176,7 @@ type Message interface {
 	Decode(v any) error
 }
 
-// Caller is a [Driver] that can send requests to a service.
+// Caller is a [Driver] that can send requests to a procedure.
 type Caller interface {
 	// DeclareCaller prepares ep to be called.
 	DeclareCaller(ep Endpoint) (Call, error)
@@ -179,7 +188,9 @@ type Caller interface {
 // It may be called from several goroutines at once. Each gets the answer to its
 // own request, and none waits for that of another. When ctx ends first it
 // returns at once, with an error that wraps ctx.Err(); an answer that arrives
-// after that is dropped.
+// after that is dropped. It does not wrap [context.Cause], which is the program's
+// own, and can be what became of another request. It keeps no reference to req or
+// res after returning.
 //
 // An error says what is known about the request. One that wraps [ErrNotSent]
 // says that nobody got it and nobody will, one that wraps [ErrRefused] that the
@@ -187,16 +198,16 @@ type Caller interface {
 // other side acted on it.
 type Call func(ctx context.Context, req, res any) error
 
-// Server is a [Driver] that can answer the requests sent to a service.
+// Server is a [Driver] that can answer the requests sent to a procedure.
 type Server interface {
 	// DeclareServer has h handle the requests to ep, from Open until Close.
 	//
 	// Several programs may serve ep. Each request is for one of them, where the
-	// transport has a way to do that.
+	// transport has a way to do that. Where it has none, each handles it, once.
 	DeclareServer(ep Endpoint, h Handler) error
 }
 
-// Handler takes the requests to a service. Unlike a [Sink] it may be called by
+// Handler takes the requests to a procedure. Unlike a [Sink] it may be called by
 // several goroutines at once.
 type Handler interface {
 	// Handle has one request answered: it calls answer once, and returns after
@@ -210,8 +221,11 @@ type Handler interface {
 	Handle(ctx context.Context, req Message, answer Answer)
 
 	// Fail reports that requests do not arrive, such as when a broker refuses the
-	// service. The next one says that they do again.
+	// procedure. The next one that is answered says that they do again.
 	Fail(err error)
+
+	// Recover reports the same without a request, as [Sink.Recover] does.
+	Recover()
 }
 
 // Answer sends the answer to one request: res, a pointer to the response, or err
@@ -222,5 +236,7 @@ type Handler interface {
 // program that answered to know.
 //
 // err reaches the caller as [ErrRefused] on a transport that can say so. On one
-// that cannot, nothing is sent, and the caller waits until it gives up.
+// that cannot, nothing is sent, and the caller waits until it gives up. The same goes
+// for a res that cannot be encoded: the request has been acted on by then, so it is
+// not for the caller to hear that it was not sent.
 type Answer func(ctx context.Context, res any, err error) error

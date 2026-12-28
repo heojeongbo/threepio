@@ -11,28 +11,27 @@ import (
 
 var errTimeout = errors.New("a call needs a timeout")
 
-// Client calls a service. It is safe for concurrent use.
+// Client calls a procedure. It is safe for concurrent use.
 type Client[Req, Res any] struct {
 	*endpoint
 	call    driver.Call
 	timeout time.Duration
 }
 
-// NewClient declares that the program calls s, and waits for an answer no
+// NewClient declares that the program calls p, and waits for an answer no
 // longer than timeout.
 //
 // The timeout is not optional because the caller's context often has none, and
-// on many transports a service nobody serves is not an error but silence.
-func NewClient[Req, Res any](n *Node, s Service[Req, Res], timeout time.Duration, opts ...Option) *Client[Req, Res] {
-	c := &Client[Req, Res]{timeout: timeout}
-	check := func(e *endpoint) error {
+// on many transports a procedure nobody serves is not an error but silence.
+func NewClient[Req, Res any](n *Node, p Procedure[Req, Res], timeout time.Duration, opts ...Option) *Client[Req, Res] {
+	c := &Client[Req, Res]{endpoint: newEndpoint(n, "call", Endpoint(p), opts), timeout: timeout}
+	c.declare(func() error {
 		if timeout <= 0 {
 			return errTimeout
 		}
-		return e.unread()
-	}
-	c.endpoint = n.declare("call", Endpoint(s), opts, check, func(e *endpoint) (err error) {
-		c.call, err = driver.DeclareCaller(n.d, e.ep)
+		return c.procedure()
+	}, func() (err error) {
+		c.call, err = driver.DeclareCaller(n.d, c.ep)
 		return err
 	})
 	return c
@@ -45,7 +44,9 @@ func NewClient[Req, Res any](n *Node, s Service[Req, Res], timeout time.Duration
 //
 //   - [ErrNotSent]: nobody got it, and nobody will. Calling again is safe.
 //   - [ErrNoAnswer]: it was sent, and nobody knows whether it was acted on. The
-//     error also wraps why the wait ended, such as [context.DeadlineExceeded].
+//     error also wraps why the wait ended, such as [context.DeadlineExceeded] or the
+//     cause of ctx. If that is the error of another request, it still is this one
+//     that was sent.
 //   - [ErrRefused]: the other side answered with an error.
 //   - Any other: the transport failed, and as far as the program can tell the
 //     request may have been acted on.
@@ -68,7 +69,7 @@ func (c *Client[Req, Res]) Call(ctx context.Context, req *Req) (*Res, error) {
 	case err == nil:
 		return res, nil
 	case ctx.Err() != nil && errors.Is(err, ctx.Err()) && !errors.Is(err, ErrNotSent):
-		return nil, c.wrap(fmt.Errorf("%w: %w", ErrNoAnswer, context.Cause(ctx)))
+		return nil, c.wrap(fmt.Errorf("%w: %w", ErrNoAnswer, reason{context.Cause(ctx)}))
 	default:
 		return nil, c.wrap(c.n.because(err))
 	}

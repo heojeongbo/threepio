@@ -9,7 +9,8 @@ import (
 
 // NeverStale is for a [State] that stands until the next one: a topic
 // published only when it changes, where silence means that nothing did. Mind
-// that silence also is what a sender that died sounds like.
+// that silence also is what a sender that died sounds like, and a connection that is
+// lost, of which [Hooks.Failing] is told.
 const NeverStale time.Duration = math.MaxInt64
 
 var (
@@ -32,20 +33,21 @@ type State[T any] struct {
 // A message older than staleAfter is not current any more: a sensor that went
 // quiet is not one that still reads the same. How long that takes depends on how
 // often the topic is published, so there is no default, and leaving it out is
-// refused.
+// refused. It counts from when the message arrived, by this program's clock.
 //
 // [NeverStale] is for a topic published on change, and the only choice for a
 // retained one. Its last message may have been sent long before it arrives, and
 // only the message itself could say when.
 func NewState[T any](n *Node, t Topic[T], staleAfter time.Duration, opts ...Option) *State[T] {
-	f := newFeed(n, t, true, opts, func(e *endpoint) error {
+	f := newFeed(n, t, true, opts)
+	f.declare(func() error {
 		switch {
 		case staleAfter <= 0:
 			return errStaleAfter
-		case e.ep.Retained && staleAfter != NeverStale:
+		case f.ep.Retained && staleAfter != NeverStale:
 			return errRetained
 		}
-		return e.concrete()
+		return f.concrete()
 	})
 	return &State[T]{endpoint: f.endpoint, f: f, staleAfter: staleAfter}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -46,7 +47,7 @@ func TestClient_Call(t *testing.T) {
 			x.ErrorIs(err, threepio.ErrNoAnswer)
 			x.ErrorIs(err, context.DeadlineExceeded)
 			x.NotErrorIs(err, threepio.ErrNotSent, "the other side has it")
-			x.EqualError(err, `threepio: call "/greenhouse/valve/set": no answer: context deadline exceeded`)
+			x.EqualError(err, `threepio: call "greenhouse/valve/set": no answer: context deadline exceeded`)
 		})
 	})
 	t.Run("the caller can give up sooner, and hears its own reason", func(t *testing.T) {
@@ -64,6 +65,29 @@ func TestClient_Call(t *testing.T) {
 			x.ErrorIs(err, threepio.ErrNoAnswer)
 			x.ErrorIs(err, why)
 		})
+	})
+	t.Run("what became of another request says nothing about this one", func(t *testing.T) {
+		// Whoever asks for several things at once gives up on the rest when one fails.
+		for _, became := range []error{threepio.ErrNotSent, threepio.ErrRefused} {
+			t.Run(became.Error(), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					x := require.New(t)
+					a, b := newPair(t)
+					c := threepio.NewClient(a, setValve, time.Hour)
+					threepio.Handle(b, setValve, never)
+					open(t, a, b)
+					ctx, cancel := context.WithCancelCause(t.Context())
+					time.AfterFunc(time.Second, func() { cancel(&fs.PathError{Op: "open", Path: "the door", Err: became}) })
+
+					_, err := c.Call(ctx, &valveRequest{30})
+					x.ErrorIs(err, threepio.ErrNoAnswer, "the other side has it")
+					x.NotErrorIs(err, became)
+					x.EqualError(err, `threepio: call "greenhouse/valve/set": no answer: open the door: `+became.Error())
+					var why *fs.PathError
+					x.ErrorAs(err, &why, "all else the reason says is there")
+				})
+			})
+		}
 	})
 	t.Run("the node closing ends it", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
@@ -85,7 +109,7 @@ func TestClient_Call(t *testing.T) {
 			x.ErrorIs(err, threepio.ErrClosed)
 		})
 	})
-	t.Run("a service nobody serves is not one that was asked", func(t *testing.T) {
+	t.Run("a procedure nobody serves is not one that was asked", func(t *testing.T) {
 		x := require.New(t)
 		n, _ := newPair(t)
 		c := threepio.NewClient(n, setValve, time.Second)
@@ -105,7 +129,7 @@ func TestClient_Call(t *testing.T) {
 		_, err := c.Call(t.Context(), &valveRequest{30})
 		x.ErrorIs(err, threepio.ErrRefused)
 		x.NotErrorIs(err, threepio.ErrNoAnswer)
-		x.EqualError(err, `threepio: call "/greenhouse/valve/set": refused: the valve is stuck`)
+		x.EqualError(err, `threepio: call "greenhouse/valve/set": refused: the valve is stuck`)
 	})
 	t.Run("nothing is not a request", func(t *testing.T) {
 		n, _ := newPair(t)

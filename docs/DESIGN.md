@@ -1,45 +1,22 @@
 # Design
 
-What the package is for, how it is put together, and why it is not put together
-in some other way. For using it see the [README](../README.md), for what can be
-added to it and what that touches [EXTENSIBILITY.md](EXTENSIBILITY.md), and for
-adding a transport [DRIVERS.md](DRIVERS.md).
+What the package is for, the ideas it is built on, and why it is not built in some
+other way. How it works inside is in [ARCHITECTURE.md](ARCHITECTURE.md), what can be
+added to it and what that touches in [EXTENSIBILITY.md](EXTENSIBILITY.md), and how to
+add a transport in [DRIVERS.md](DRIVERS.md). For using it see the
+[README](../README.md).
 
-## One boundary
+## Two sides
 
-```mermaid
-flowchart LR
-    main["main"]
-    subgraph programs["knows no transport"]
-        program["your program"]
-        contract["your contract<br/>Topic, Service"]
-        threepio["threepio<br/>State, Stream, Publisher,<br/>Client, Handle"]
-    end
-    driver["package driver<br/>what a transport has to do"]
-    subgraph transports["knows no program, and no message"]
-        adapter["a driver"]
-        client["the client library<br/>of its transport"]
-    end
-    main --> program
-    main --> adapter
-    program --> contract
-    program --> threepio
-    contract --> threepio
-    threepio --> driver
-    adapter --> driver
-    adapter --> client
-```
-
-An arrow says that one imports the other. There is none from a program to a
-transport, or back: a transport ends at `driver.Driver`, and only `main` knows
-which one it is. A program may name that interface, as the type of what it is
-given.
-
-The two sides have opposite wishes. A program wants few, sharp promises, and a
-transport has its own idea of all of them. So the driver interface is small and
-says exactly what is asked, and what programs like to have, such as a newest
+A program and a transport have opposite wishes. A program wants few, sharp promises,
+and a transport has its own idea of all of them. So the interface between them is
+small and says exactly what is asked, and what programs like to have, such as a newest
 value, an age, a queue per reader or an orderly shutdown, is written once in the
 middle.
+
+Neither side knows the other. A program is written against package `threepio`, a
+driver against package `driver`, and only `main` has
+[an arrow to both](ARCHITECTURE.md#one-boundary).
 
 Everything comes in from outside: the contract as values, the driver, its codec
 and the hooks as arguments. There is no global state, so two nodes in one process
@@ -97,102 +74,14 @@ classDiagram
 | Composite | `Mux` | several transports are one driver, and `Node` never learns of it | |
 | Observer | `Subscription` | readers come and go without knowing each other | a queue for each, and a rule for when it is full |
 
-## What happens
-
-A node only moves forward. Everything is declared before it opens and used while it
-is open, so a driver has no other order to be ready for:
-
-```mermaid
-stateDiagram-v2
-    [*] --> declaring : New
-    declaring --> opening : Open
-    opening --> open : all it needs can be used
-    open --> closed : Close
-    opening --> closed : something cannot, or Close
-    declaring --> closed : Close
-    closed --> [*]
-```
-
-**Opening** finds what cannot work, all of it at once:
-
-```mermaid
-flowchart TB
-    declared["an endpoint is declared"] --> right{"does the<br/>declaration<br/>make sense?"}
-    right -- "yes" --> able{"can this<br/>transport<br/>do it?"}
-    right -- "no" --> fails["Open fails,<br/>and names them all"]
-    able -- "no" --> optional{"is it<br/>Optional?"}
-    able -- "yes" --> usable["it can be used<br/>once Open returns"]
-    optional -- "no" --> fails
-    optional -- "yes" --> without["Open succeeds without it,<br/>and tells Hooks.Unavailable"]
-```
-
-**A message** is decoded once, however many read it, and the driver waits for none
-of them:
-
-```mermaid
-sequenceDiagram
-    participant D as the driver
-    participant F as feed
-    participant S as State
-    participant Q as Subscription<br/>one per reader
-    participant P as the program
-    D->>F: Deliver(m)
-    F->>F: decode m
-    F->>S: this is the newest
-    F->>Q: queue it, in place of the oldest if there is no room
-    F-->>D: go on
-    P->>S: Get()
-    S-->>P: the newest, unless it is too old
-    Q-->>P: the next, whenever the reader is ready
-```
-
-**A request** ends in an answer, or in an error that says what is known about it:
-
-```mermaid
-sequenceDiagram
-    participant P as the program
-    participant A as its driver
-    participant B as the driver of<br/>the other side
-    participant H as its handler
-    P->>A: Call(ctx, req)
-    alt it is certain that nobody gets it
-        A-->>P: ErrNotSent, so asking again repeats nothing
-    else it leaves
-        A->>B: the request
-        B->>H: Handle(ctx, req, answer)
-        alt it is answered
-            H->>B: answer(ctx, res, nil)
-            B->>A: the response
-            A-->>P: the response
-        else the handler returns an error
-            H->>B: answer(ctx, nil, err)
-            B->>A: that it was refused, if the transport can say so
-            A-->>P: ErrRefused
-        else nothing comes in time
-            A-->>P: ErrNoAnswer, so it may have been done
-        end
-    end
-```
-
-**Closing** waits for what is under way, and only then closes the transport below:
-
-```mermaid
-sequenceDiagram
-    participant P as the program
-    participant N as Node
-    participant W as sends, calls<br/>and handlers
-    participant D as the driver
-    P->>N: Close()
-    Note over N: nothing new begins
-    N->>W: your ctx has ended
-    N->>D: stop every subscription
-    W-->>N: all have returned, and every answer is out
-    N->>D: Close()
-    Note over D: what it has taken goes out,<br/>and it disconnects
-    N-->>P: what went wrong on the way, if anything did
-```
-
 ## Decisions
+
+**Topic and procedure.** The two words are not those of one transport.
+[WAMP](https://wamp-proto.org/wamp_latest_ietf.html), which has both side by side
+too, calls them that, and [Connect](https://pkg.go.dev/connectrpc.com/connect#Spec)
+says procedure for what is called. *Service* would be the obvious word for some and
+the wrong one for others: it is a group of procedures in gRPC, and a program that
+runs nearly everywhere else.
 
 **Declare, then open.** Every endpoint is known before anything runs. Some
 transports need that, because they fix their endpoints as they start, and the
@@ -211,7 +100,7 @@ where the endpoint is declared.
 **What there is more to ask of a driver becomes one more small interface.** A
 driver has it or has not, and those that were there before go on as they are.
 What a driver is given can simply grow: it calls `Sink` and `Handler`, and
-does not implement them, so a new method breaks no driver.
+does not implement them, so a new method breaks no driver. `Recover` came that way.
 
 **Refused, not weakened.** A transport that cannot keep a last message says so,
 instead of accepting the topic and dropping that part. The difference would show
@@ -223,10 +112,25 @@ knows. `database/sql` has the same rule for `driver.ErrBadConn`. The package nev
 sends anything again itself, because whether doing it twice is harmless is known
 to nobody but the program.
 
+**What became of one request says nothing about another.** A program that asks for
+several things often gives up on the rest when one fails, and passes on its error as
+the reason. If that one was not sent, the reason says so, and the others may have been
+done all the same. So `Call` has the reason in its error, for whoever wants to know why,
+and keeps it from answering for the request itself.
+
 **A state has an age.** What is there and what is true now are the same thing
 only while messages keep coming. `NewState` asks for the age because there is no
 good default, and a topic published on change says `NeverStale` where everybody
 can see it.
+
+**Failing is something an endpoint is, not something it does.** A topic nobody can
+decode fails as often as it is sent, and a lost connection takes every endpoint with
+it. So a program is told when that begins and when it is over, once each and in that
+order, and can keep a log or a light by it. What is wrong with the transport and what
+is wrong with the messages are kept apart, since neither says anything of the other: a
+request that is handled well does not mean that another one would arrive. So are the
+topics that a pattern finds, since one of many that sends nonsense is not mended by the
+next message from another.
 
 **A last message outlives a connection, and nothing else does.** What is
 published on change is often sent once, as a program starts, when there may be no
@@ -300,22 +204,3 @@ a thing should come out.
 | `x/net/nettest` | a conformance test that is given a function which makes a connected pair | |
 | nats.go, autopaho | connecting for as long as it takes, and subscriptions that outlive a connection | what they keep of what is sent without one |
 | NATS micro | endpoints under a prefix, which is `Under` | |
-
-## Locks
-
-For whoever changes `node.go` or `feed.go`.
-
-| Lock | Guards | Held while |
-|---|---|---|
-| `Node.opening` | that `Close` does not overtake `Open` | `Open` runs |
-| `feed.gate` | whether the topic is being received | the driver starts or stops receiving |
-| `Node.mu` | the phase, and what was declared | an endpoint is declared, or a use is counted |
-| `feed.mu` | the messages, who reads them, and which wait for `Every` | a message is handed out |
-
-They are taken in that order. The driver may be inside `Deliver` when it is asked
-to stop, and waits for it. So `Deliver` takes `feed.mu` only, and nobody holds
-that while asking the driver for anything.
-
-`Node.busy` counts sends, calls, waits, and handlers until they have answered. It
-only grows under `Node.mu` while the node is open, so once the phase is closed it
-can only shrink, and `Close` can wait for it.

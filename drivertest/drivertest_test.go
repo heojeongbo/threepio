@@ -27,102 +27,29 @@ type suite = Suite[reading, request, response]
 
 // correct describes a driver that passes every check.
 func correct() suite {
+	var latest *memory.Network
 	return suite{
 		Pair: func(testing.TB) (a, b driver.Driver) {
-			n := memory.NewNetwork(driver.JSON)
-			return n.Driver(), n.Driver()
+			latest = memory.NewNetwork(driver.JSON)
+			return latest.Driver(), latest.Driver()
 		},
-		Topic:    driver.Endpoint{Name: "/greenhouse/temperature"},
-		Retained: driver.Endpoint{Name: "/greenhouse/door", Retained: true},
-		Pattern:  driver.Endpoint{Name: "/{where}/temperature"},
-		Message:  func(i int) *reading { return &reading{Celsius: i} },
-		Service:  driver.Endpoint{Name: "/greenhouse/valve/set"},
-		Request:  func(i int) *request { return &request{Percent: i} },
-		Response: func(req *request) *response { return &response{Percent: req.Percent * 2} },
-		Settle:   5 * time.Millisecond,
+		Topic:     driver.Endpoint{Name: "greenhouse/temperature"},
+		Retained:  driver.Endpoint{Name: "greenhouse/door", Retained: true},
+		Pattern:   driver.Endpoint{Name: "{where}/temperature"},
+		Message:   func(i int) *reading { return &reading{Celsius: i} },
+		Procedure: driver.Endpoint{Name: "greenhouse/valve/set"},
+		Request:   func(i int) *request { return &request{Percent: i} },
+		Response:  func(req *request) *response { return &response{Percent: req.Percent * 2} },
+		Interrupt: func(testing.TB, driver.Driver, driver.Driver) (mend func()) { return latest.Interrupt() },
+		Settle:    5 * time.Millisecond,
 	}
 }
 
-// line is the connection of the two programs of a suite. While it is cut, sending
-// and calling fail, except on a retained topic, whose last message it keeps for
-// later.
-type line struct {
-	mu   sync.Mutex
-	down bool
-	kept map[string]func()
-}
-
-func (l *line) cut() (mend func()) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.down, l.kept = true, map[string]func(){}
-	return func() {
-		l.mu.Lock()
-		defer l.mu.Unlock()
-		for _, send := range l.kept {
-			send()
-		}
-		l.down = false
-	}
-}
-
-// onLine is a driver that reaches the others over a line.
-type onLine struct {
-	driver.Driver
-	line *line
-}
-
-func (d onLine) Next() driver.Driver { return d.Driver }
-
-func (d onLine) DeclarePublisher(ep driver.Endpoint) (driver.Send, error) {
-	next, err := driver.DeclarePublisher(d.Driver, ep)
-	return func(ctx context.Context, v any) error {
-		d.line.mu.Lock()
-		defer d.line.mu.Unlock()
-		switch {
-		case !d.line.down:
-			return next(ctx, v)
-		case ep.Retained:
-			m := *v.(*reading)
-			d.line.kept[ep.Name] = func() { _ = next(context.Background(), &m) }
-			return nil
-		default:
-			return driver.ErrNotSent
-		}
-	}, err
-}
-
-func (d onLine) DeclareCaller(ep driver.Endpoint) (driver.Call, error) {
-	next, err := driver.DeclareCaller(d.Driver, ep)
-	return func(ctx context.Context, req, res any) error {
-		d.line.mu.Lock()
-		down := d.line.down
-		d.line.mu.Unlock()
-		if down {
-			return driver.ErrNotSent
-		}
-		return next(ctx, req, res)
-	}, err
-}
-
-// overLines returns s, with a line for each pair of programs, which connected is
-// given first.
-func (s Suite[M, Req, Res]) overLines(connected func(l *line)) Suite[M, Req, Res] {
-	pair := s.Pair
-	s.Pair = func(t testing.TB) (driver.Driver, driver.Driver) {
-		l := &line{}
-		connected(l)
-		a, b := pair(t)
-		return onLine{a, l}, onLine{b, l}
-	}
+// connectionless describes one without a connection to lose.
+func connectionless() suite {
+	s := correct()
+	s.Interrupt = nil
 	return s
-}
-
-// interrupted returns s with a connection that can be lost.
-func interrupted(s suite) suite {
-	var latest *line
-	s.Interrupt = func(testing.TB, driver.Driver, driver.Driver) func() { return latest.cut() }
-	return s.overLines(func(l *line) { latest = l })
 }
 
 // queue is what a driver holds back while there is no connection, which it must
@@ -174,6 +101,32 @@ type renamed struct {
 }
 
 func (m renamed) Name() string { return m.name }
+
+// forgetful is what a driver tells that never says that it works again.
+type (
+	forgetfulSink    struct{ driver.Sink }
+	forgetfulHandler struct{ driver.Handler }
+)
+
+func (forgetfulSink) Recover()    {}
+func (forgetfulHandler) Recover() {}
+
+// quiet is what one tells that does not say that anything has failed.
+type (
+	quietSink    struct{ driver.Sink }
+	quietHandler struct{ driver.Handler }
+)
+
+func (quietSink) Fail(error)    {}
+func (quietHandler) Fail(error) {}
+
+// into returns an OnReceive that has the driver receive into what f makes of the
+// sink.
+func into(f func(s driver.Sink) driver.Sink) func(driver.Receive) driver.Receive {
+	return func(next driver.Receive) driver.Receive {
+		return func(s driver.Sink) (func() error, error) { return next(f(s)) }
+	}
+}
 
 // observed is a message that tells when it has been decoded.
 type observed struct {
@@ -252,12 +205,19 @@ func celsius(v any) int { return v.(*reading).Celsius }
 func linger(ctx context.Context) { <-ctx.Done() }
 
 func TestSuite_PassesACorrectDriver(t *testing.T) {
-	interrupted(correct()).Run(t)
+	correct().Run(t)
 }
 
 // A transport with connections may have none yet when Open returns.
 func TestSuite_PassesADriverThatConnectsLater(t *testing.T) {
-	correct().overLines(func(l *line) { time.AfterFunc(3*time.Millisecond, l.cut()) }).Run(t)
+	s := correct()
+	pair := s.Pair
+	s.Pair = func(t testing.TB) (a, b driver.Driver) {
+		a, b = pair(t)
+		time.AfterFunc(3*time.Millisecond, s.Interrupt(t, a, b))
+		return a, b
+	}
+	s.Run(t)
 }
 
 func TestSuite_FailsAFaultyDriver(t *testing.T) {
@@ -346,7 +306,7 @@ func TestSuite_FailsAFaultyDriver(t *testing.T) {
 			"a subscription receives its own topic only",
 			"it receives whatever arrives",
 			faulty.Driver{OnDeclare: func(ep *driver.Endpoint) error {
-				ep.Name = "/greenhouse/temperature"
+				ep.Name = "greenhouse/temperature"
 				return nil
 			}},
 			"received 2 messages, [&{Celsius:1} &{Celsius:2}], not the 1 that were sent",
@@ -531,6 +491,19 @@ func TestSuite_FailsAFaultyDriver(t *testing.T) {
 		},
 		{
 			"a call that is given up returns, and does not say it was not sent",
+			"it says why the caller gave up, which is what another call came to",
+			faulty.Driver{OnCall: func(next driver.Call) driver.Call {
+				return func(ctx context.Context, req, res any) error {
+					if err := next(ctx, req, res); err != nil {
+						return fmt.Errorf("%w: %w", err, context.Cause(ctx))
+					}
+					return nil
+				}
+			}},
+			"it returned context canceled: another request was not sent, which is not the error of its context alone",
+		},
+		{
+			"a call that is given up returns, and does not say it was not sent",
 			"its answer goes to the next call",
 			func() faulty.Driver {
 				var unread atomic.Pointer[response]
@@ -636,6 +609,19 @@ func TestSuite_FailsAFaultyDriver(t *testing.T) {
 				}
 			}},
 			"it returned <nil>",
+		},
+		{
+			"an error from the handler is no answer",
+			"the caller is given the error itself, which is about another request",
+			faulty.Driver{OnCall: func(next driver.Call) driver.Call {
+				return func(ctx context.Context, req, res any) error {
+					if err := next(ctx, req, res); err != nil {
+						return fmt.Errorf("%w: %w", err, errAnother)
+					}
+					return nil
+				}
+			}},
+			"it returned refused: another request was not sent: another request was not sent, which",
 		},
 		{
 			"a slow handler holds up nothing else",
@@ -753,9 +739,9 @@ func TestSuite_FailsAFaultyDriver(t *testing.T) {
 			"a pattern receives the topics it matches, under their names",
 			"a message arrives under the name of the pattern",
 			faulty.Driver{OnReceive: faulty.Deliver(func(s driver.Sink, m driver.Message) {
-				s.Deliver(renamed{m, "/{where}/temperature"})
+				s.Deliver(renamed{m, "{where}/temperature"})
 			})},
-			`arrived under the name "/{where}/temperature"`,
+			`arrived under the name "{where}/temperature"`,
 		},
 		{
 			"messages arrive in the order they were sent",
@@ -811,8 +797,8 @@ func TestSuite_Interrupt(t *testing.T) {
 	})
 	t.Run("a subscription has to outlive it", func(t *testing.T) {
 		x := require.New(t)
-		skips(t, correct(), reconnected)
-		passes(t, interrupted(correct()), reconnected)
+		skips(t, connectionless(), reconnected)
+		passes(t, correct(), reconnected)
 
 		// The sender takes a while to be connected again, and says so.
 		var refusing atomic.Int32
@@ -847,17 +833,17 @@ func TestSuite_Interrupt(t *testing.T) {
 
 	t.Run("a message that cannot leave has to be given up", func(t *testing.T) {
 		x := require.New(t)
-		var l line
+		var line sync.Mutex
 		s := correct().with(faulty.Driver{OnSend: func(next driver.Send) driver.Send {
 			return func(ctx context.Context, v any) error {
-				l.mu.Lock() // held for as long as the connection is lost, whatever ctx says
-				defer l.mu.Unlock()
+				line.Lock() // held for as long as the connection is lost, whatever ctx says
+				defer line.Unlock()
 				return next(ctx, v)
 			}
 		}})
 		s.Interrupt = func(t testing.TB, _, _ driver.Driver) func() {
-			l.mu.Lock()
-			mend := sync.OnceFunc(l.mu.Unlock)
+			line.Lock()
+			mend := sync.OnceFunc(line.Unlock)
 			t.Cleanup(mend)
 			return mend
 		}
@@ -865,7 +851,7 @@ func TestSuite_Interrupt(t *testing.T) {
 	})
 	t.Run("a broker that is started again is not the driver's", func(t *testing.T) {
 		x := require.New(t)
-		s := interrupted(correct())
+		s := correct()
 		interrupt := s.Interrupt
 		broker := func() { go linger(t.Context()) }
 		s.Interrupt = func(t testing.TB, a, b driver.Driver) func() {
@@ -879,7 +865,7 @@ func TestSuite_Interrupt(t *testing.T) {
 		passes(t, s, reconnected)
 
 		// What the driver itself starts to reconnect still is.
-		s = interrupted(correct()).with(faulty.Driver{OnSend: func(next driver.Send) driver.Send {
+		s = correct().with(faulty.Driver{OnSend: func(next driver.Send) driver.Send {
 			return func(ctx context.Context, v any) error {
 				go linger(t.Context())
 				return next(ctx, v)
@@ -890,8 +876,8 @@ func TestSuite_Interrupt(t *testing.T) {
 	t.Run("a retained topic has to keep its last message", func(t *testing.T) {
 		x := require.New(t)
 		const check = "a retained topic keeps its last message through a lost connection"
-		skips(t, correct(), check)
-		passes(t, interrupted(correct()), check)
+		skips(t, connectionless(), check)
+		passes(t, correct(), check)
 
 		// losing returns a suite whose connection, while it is lost, has the fault.
 		losing := func(fault func(lost *atomic.Bool) faulty.Driver) suite {
@@ -948,6 +934,47 @@ func TestSuite_Interrupt(t *testing.T) {
 			failure(t, s, check))
 	})
 
+	t.Run("a driver has to say that it is over", func(t *testing.T) {
+		x := require.New(t)
+		const check = "a driver that says that the connection is lost also says when it is back"
+		topicsOnly, proceduresOnly := correct(), correct()
+		topicsOnly.Procedure = driver.Endpoint{}
+		proceduresOnly.Topic = driver.Endpoint{}
+		skips(t, connectionless(), check)
+		for _, s := range []suite{correct(), topicsOnly, proceduresOnly} {
+			passes(t, s, check)
+		}
+
+		// It is only asked of one that says that the connection is lost.
+		skips(t, correct().with(faulty.Driver{
+			OnReceive: into(func(s driver.Sink) driver.Sink { return quietSink{s} }),
+			OnHandle:  func(h driver.Handler) driver.Handler { return quietHandler{h} },
+		}), check)
+
+		const unsaid = "the connection is back, and the driver has not said so within 250ms; what was reported last: there is no connection"
+		x.Equal(unsaid, failure(t, correct().with(faulty.Driver{
+			OnReceive: into(func(s driver.Sink) driver.Sink { return forgetfulSink{s} }),
+		}), check))
+		x.Equal(unsaid, failure(t, correct().with(faulty.Driver{
+			OnHandle: func(h driver.Handler) driver.Handler { return forgetfulHandler{h} },
+		}), check))
+
+		// It says so when it is connected, and has yet to subscribe.
+		var connected atomic.Bool
+		s := correct().with(faulty.Driver{OnReceive: faulty.Deliver(func(s driver.Sink, m driver.Message) {
+			if !connected.Load() {
+				s.Deliver(m)
+			}
+		})})
+		interrupt := s.Interrupt
+		s.Interrupt = func(t testing.TB, a, b driver.Driver) func() {
+			connected.Store(true)
+			return interrupt(t, a, b)
+		}
+		x.Equal("the driver has said that the connection is back, and what was sent after that did not arrive within 250ms",
+			failure(t, s, check))
+	})
+
 	// late returns a suite whose driver holds a request back while there is no
 	// connection, and tells its caller err.
 	late := func(err error) suite {
@@ -965,8 +992,8 @@ func TestSuite_Interrupt(t *testing.T) {
 	}
 	t.Run("a request must not be handled twice", func(t *testing.T) {
 		x := require.New(t)
-		skips(t, correct(), once)
-		passes(t, interrupted(correct()), once)
+		skips(t, connectionless(), once)
+		passes(t, correct(), once)
 
 		// A broker delivers again what nobody has acknowledged, and this driver
 		// acknowledges a request when it is done with it.
@@ -1043,18 +1070,18 @@ func TestSuite_Interrupt(t *testing.T) {
 	})
 	t.Run("a program starts and ends without it", func(t *testing.T) {
 		const starts, ends = "what starts without a connection works once there is one", "a driver closes without a connection"
-		topicsOnly, servicesOnly := correct(), correct()
-		topicsOnly.Service = driver.Endpoint{}
-		servicesOnly.Topic = driver.Endpoint{}
-		for name, s := range map[string]suite{"both": correct(), "topics": topicsOnly, "services": servicesOnly} {
+		topicsOnly, proceduresOnly := correct(), correct()
+		topicsOnly.Procedure = driver.Endpoint{}
+		proceduresOnly.Topic = driver.Endpoint{}
+		for name, s := range map[string]suite{"both": correct(), "topics": topicsOnly, "procedures": proceduresOnly} {
 			t.Run("on a transport with "+name, func(t *testing.T) {
-				passes(t, interrupted(s), starts)
-				passes(t, interrupted(s), ends)
+				passes(t, s, starts)
+				passes(t, s, ends)
 			})
 		}
 		x := require.New(t)
-		skips(t, correct(), starts)
-		skips(t, correct(), ends)
+		skips(t, connectionless(), starts)
+		skips(t, connectionless(), ends)
 
 		// apart returns a suite whose drivers have the fault while they are apart.
 		apart := func(fault func(down *atomic.Bool) faulty.Driver) suite {
@@ -1114,8 +1141,8 @@ func TestSuite_NeverOpened(t *testing.T) {
 		declares driver.Endpoint
 		without  func(s *suite)
 	}{
-		{"a topic", correct().Topic, func(s *suite) { s.Service = driver.Endpoint{} }},
-		{"a service", correct().Service, func(s *suite) { s.Topic = driver.Endpoint{} }},
+		{"a topic", correct().Topic, func(s *suite) { s.Procedure = driver.Endpoint{} }},
+		{"a procedure", correct().Procedure, func(s *suite) { s.Topic = driver.Endpoint{} }},
 	} {
 		t.Run(c.name+" is declared for it", func(t *testing.T) {
 			var declared atomic.Bool
@@ -1152,14 +1179,14 @@ func TestSuite_WithoutAnEndpoint(t *testing.T) {
 		s := correct()
 		s.Retained = driver.Endpoint{}
 
-		x.Contains(failure(t, s, "a retained topic is refused"), "publishing {Name:/greenhouse/temperature")
+		x.Contains(failure(t, s, "a retained topic is refused"), "publishing {Name:greenhouse/temperature")
 		refusing := s.with(refuse(func(ep *driver.Endpoint) bool { return ep.Retained }))
 		passes(t, refusing, "a retained topic is refused")
 
 		// It is the reader that starts too late.
 		var published atomic.Bool
 		halfway := s.with(refuse(func(ep *driver.Endpoint) bool { return ep.Retained && !published.Swap(true) }))
-		x.Regexp(`^subscribing to \{Name:/greenhouse/temperature.*\} returned <nil>, not an error that wraps errors\.ErrUnsupported`,
+		x.Regexp(`^subscribing to \{Name:greenhouse/temperature.*\} returned <nil>, not an error that wraps errors\.ErrUnsupported`,
 			failure(t, halfway, "a retained topic is refused"))
 	})
 	t.Run("a driver that cannot find topics has to refuse a pattern", func(t *testing.T) {
@@ -1179,9 +1206,9 @@ func TestSuite_WithoutAnEndpoint(t *testing.T) {
 		passes(t, s, "a slow handler holds up nothing else")
 		passes(t, s, "a driver that was never opened closes")
 	})
-	t.Run("a transport without services is not checked for them", func(t *testing.T) {
+	t.Run("a transport without procedures is not checked for them", func(t *testing.T) {
 		s := correct()
-		s.Service = driver.Endpoint{}
+		s.Procedure = driver.Endpoint{}
 
 		skips(t, s, "every call gets the answer to its own request")
 		passes(t, s, "messages arrive in the order they were sent")
@@ -1221,7 +1248,7 @@ func TestSuite_Equal(t *testing.T) {
 			n := memory.NewNetwork(opaqueCodec{driver.JSON})
 			return n.Driver(), n.Driver()
 		},
-		Topic:   driver.Endpoint{Name: "/greenhouse/temperature"},
+		Topic:   driver.Endpoint{Name: "greenhouse/temperature"},
 		Message: func(i int) *opaque { return &opaque{Celsius: i} },
 		Settle:  5 * time.Millisecond,
 	}

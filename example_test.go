@@ -98,8 +98,8 @@ func ExampleTopic_Under() {
 	n := threepio.New(net.Driver())
 	defer n.Close()
 
-	north := threepio.NewPublisher(n, greenhouse.Temperature.Under("/house/north"))
-	all := threepio.NewStream(n, greenhouse.Temperature.Under("/house/{name}"))
+	north := threepio.NewPublisher(n, greenhouse.Temperature.Under("house/north"))
+	all := threepio.NewStream(n, greenhouse.Temperature.Under("house/{name}"))
 	if err := n.Open(ctx); err != nil {
 		fmt.Println(err)
 		return
@@ -114,7 +114,91 @@ func ExampleTopic_Under() {
 	_ = north.Send(ctx, &greenhouse.Reading{Celsius: 20})
 	m := <-sub.C
 	fmt.Printf("%s: %v °C\n", m.Name, m.Value.Celsius)
-	// Output: /house/north/greenhouse/temperature: 20 °C
+	// Output: house/north/greenhouse/temperature: 20 °C
+}
+
+// What goes wrong without anybody having called is told to the hooks, and so is
+// that it works again.
+func ExampleHooks() {
+	net := memory.NewNetwork(driver.JSON)
+	n := threepio.New(net.Driver())
+	defer n.Close()
+	n.Hooks = threepio.Hooks{
+		Failing:   func(_ threepio.Endpoint, err error) { fmt.Println(err) },
+		Recovered: func(ep threepio.Endpoint) { fmt.Println(ep.Name, "works again") },
+	}
+	threepio.NewState(n, greenhouse.Temperature, 2*time.Second)
+	if err := n.Open(context.Background()); err != nil {
+		fmt.Println(err)
+		return
+	}
+
+	mend := net.Interrupt() // as starting a broker again does
+	mend()
+	// Output:
+	// threepio: subscribe "greenhouse/temperature": there is no connection
+	// greenhouse/temperature works again
+}
+
+// Everybody who reads a topic shares its messages. Who wants to change one changes
+// a copy.
+func ExampleState_Get() {
+	ctx := context.Background()
+	net := memory.NewNetwork(driver.JSON)
+	other := newHouse(net.Driver())
+	defer other.Close()
+	n := threepio.New(net.Driver())
+	defer n.Close()
+	temperature := threepio.NewState(n, greenhouse.Temperature, 2*time.Second)
+	if err := errors.Join(other.Open(ctx), n.Open(ctx)); err != nil {
+		fmt.Println(err)
+		return
+	}
+	_ = other.temperature.Send(ctx, &greenhouse.Reading{Celsius: 21})
+
+	now, ok := temperature.Get()
+	if !ok {
+		fmt.Println("nobody knows")
+		return
+	}
+	corrected := *now // a slice, a map or a pointer in it would need a copy of its own
+	corrected.Celsius -= 0.5
+	fmt.Println(corrected.Celsius, now.Celsius)
+	// Output: 20.5 21
+}
+
+// Close waits for a handler for as long as that takes. A program that cannot
+// leaves without it.
+func ExampleNode_Close() {
+	ctx := context.Background()
+	net := memory.NewNetwork(driver.JSON)
+	n, other := threepio.New(net.Driver()), threepio.New(net.Driver())
+	begun, jammed := make(chan struct{}), make(chan struct{})
+	defer close(jammed)
+	threepio.Handle(n, greenhouse.SetValve,
+		func(context.Context, *greenhouse.ValveRequest) (*greenhouse.ValveResponse, error) {
+			close(begun)
+			<-jammed // and it takes no notice of its context
+			return nil, errors.New("it is jammed")
+		})
+	valve := threepio.NewClient(other, greenhouse.SetValve, time.Minute)
+	if err := errors.Join(n.Open(ctx), other.Open(ctx)); err != nil {
+		fmt.Println(err)
+		return
+	}
+	defer other.Close()
+	go func() { _, _ = valve.Call(ctx, &greenhouse.ValveRequest{Percent: 50}) }()
+	<-begun
+
+	closed := make(chan error, 1)
+	go func() { closed <- n.Close() }()
+	select {
+	case err := <-closed:
+		fmt.Println("closed:", err)
+	case <-time.After(10 * time.Millisecond):
+		fmt.Println("a handler does not end")
+	}
+	// Output: a handler does not end
 }
 
 // Reading back what was just changed: the message that is there is the one from

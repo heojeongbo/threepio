@@ -1,12 +1,12 @@
 // Package threepio lets a program exchange typed messages with others without
 // knowing which transport carries them.
 //
-// A program names its topics and services once, and declares on a [Node] what
+// A program names its topics and procedures once, and declares on a [Node] what
 // it does with them:
 //
 //	var (
-//		Temperature = threepio.Topic[Reading]{Name: "/greenhouse/temperature"}
-//		SetValve    = threepio.Service[ValveRequest, ValveResponse]{Name: "/greenhouse/valve/set"}
+//		Temperature = threepio.Topic[Reading]{Name: "greenhouse/temperature"}
+//		SetValve    = threepio.Procedure[ValveRequest, ValveResponse]{Name: "greenhouse/valve/set"}
 //	)
 //
 //	n := threepio.New(d) // d is a driver: the only thing that knows the transport
@@ -19,12 +19,12 @@
 //	defer n.Close()
 //
 // There is one declaration for each thing a program needs of a topic or a
-// service:
+// procedure:
 //
 //   - [State] is what is true now: the newest message, unless it is too old.
 //   - [Stream] is every message, for as long as somebody reads them.
 //   - [Publisher] sends messages.
-//   - [Client] calls a service, and [Handle] answers for one.
+//   - [Client] calls a procedure, and [Handle] answers for one.
 //
 // # Transports
 //
@@ -42,6 +42,8 @@
 //     [ErrNoAnswer]. Nothing is ever sent again behind the program's back, nor
 //     kept for when there is somebody to take it.
 //   - No reader holds up the transport or another reader.
+//   - What goes wrong where nobody waits for it is told to [Hooks], and so is that it
+//     works again.
 //   - Once [Node.Close] has returned, what was sent is out, and nothing of the
 //     node is running.
 //
@@ -50,6 +52,6 @@
 // Nothing here is global. A program that deals with many others of one kind, such
 // as one screen that controls every greenhouse, opens a node for each, which
 // comes and goes with it: one that hangs or fails holds up nobody else's. Where
-// they share a transport, [Topic.Under] and [Service.Under] name the same
+// they share a transport, [Topic.Under] and [Procedure.Under] name the same
 // endpoints for each.
 package threepio

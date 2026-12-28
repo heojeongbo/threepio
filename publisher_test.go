@@ -40,7 +40,7 @@ func TestPublisher_Send(t *testing.T) {
 		open(t, n)
 		err := p.Send(t.Context(), nil)
 		x.ErrorIs(err, threepio.ErrNotSent)
-		x.EqualError(err, `threepio: publish "/greenhouse/temperature": not sent: there is no message`)
+		x.EqualError(err, `threepio: publish "greenhouse/temperature": not sent: there is no message`)
 	})
 	t.Run("the transport's error is passed on, and no more is claimed", func(t *testing.T) {
 		x := require.New(t)
@@ -52,6 +52,6 @@ func TestPublisher_Send(t *testing.T) {
 		err := p.Send(t.Context(), &reading{21})
 		x.ErrorIs(err, errFault)
 		x.NotErrorIs(err, threepio.ErrNotSent)
-		x.EqualError(err, `threepio: publish "/greenhouse/temperature": fault`)
+		x.EqualError(err, `threepio: publish "greenhouse/temperature": fault`)
 	})
 }

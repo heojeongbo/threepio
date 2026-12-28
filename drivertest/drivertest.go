@@ -6,7 +6,7 @@
 //	func TestDriver(t *testing.T) {
 //		drivertest.Suite[Reading, ValveRequest, ValveResponse]{
 //			Pair:    pair, // two programs that can reach each other
-//			Topic:   driver.Endpoint{Name: "/temperature"},
+//			Topic:   driver.Endpoint{Name: "temperature"},
 //			Message: func(i int) *Reading { return &Reading{Celsius: float64(i)} },
 //			...
 //		}.Run(t)
@@ -34,11 +34,11 @@ import (
 // Suite describes a driver to the checks: how to reach it, and what it can
 // carry. M is a message, and Req and Res are a request and the response to it.
 //
-// What the transport cannot do is left empty. Without a Topic or a Service the
-// checks of topics or services are skipped. Without Retained or Pattern the
+// What the transport cannot do is left empty. Without a Topic or a Procedure the
+// checks of topics or procedures are skipped. Without Retained or Pattern the
 // driver is checked to refuse such an endpoint.
 //
-// The names of Topic and Service are also used with a 2 after them, which matters
+// The names of Topic and Procedure are also used with a 2 after them, which matters
 // to a transport that has to know its names beforehand.
 type Suite[M, Req, Res any] struct {
 	// Pair returns two programs that can reach each other. Every check asks for
@@ -57,11 +57,11 @@ type Suite[M, Req, Res any] struct {
 	// Pattern is a pattern that the name of Topic matches.
 	Pattern driver.Endpoint
 
-	// Service is a service, Request the i-th request to it, each different from
+	// Procedure is a procedure, Request the i-th request to it, each different from
 	// the others, and Response the answer to a request.
-	Service  driver.Endpoint
-	Request  func(i int) *Req
-	Response func(req *Req) *Res
+	Procedure driver.Endpoint
+	Request   func(i int) *Req
+	Response  func(req *Req) *Res
 
 	// Equal compares two messages, two requests or two responses, given as
 	// pointers. The default is reflect.DeepEqual. Protobuf messages need
@@ -73,6 +73,9 @@ type Suite[M, Req, Res any] struct {
 	// broker between them would, and returns what mends it. One of several is
 	// enough, where they have more than one. It is also called before they are
 	// opened. Without it the checks of a lost connection are skipped.
+	//
+	// A transport without connections can still come to a halt, as a socket does whose
+	// buffer is full. Then Interrupt is what does that.
 	Interrupt func(t testing.TB, a, b driver.Driver) (mend func())
 
 	// Patience is how long to wait for what has to happen, such as two programs
@@ -103,7 +106,7 @@ type check[M, Req, Res any] struct {
 
 func (s Suite[M, Req, Res]) checks() []check[M, Req, Res] {
 	type p = *pair[M, Req, Res]
-	either := cmp.Or(s.Topic, s.Service)
+	either := cmp.Or(s.Topic, s.Procedure)
 	interrupted := func(ep driver.Endpoint) driver.Endpoint {
 		if s.Interrupt == nil {
 			return driver.Endpoint{}
@@ -121,17 +124,18 @@ func (s Suite[M, Req, Res]) checks() []check[M, Req, Res] {
 		{"a late subscriber hears nothing old", s.Topic, p.nothingOld},
 		{"the last message arrives however seldom the reader looks", s.Topic, p.seldom},
 		{"what Send has taken arrives although the driver closes", s.Topic, p.lastMessages},
-		{"every call gets the answer to its own request", s.Service, p.answers},
-		{"a call nobody answers ends", s.Service, p.nobody},
-		{"a request nobody takes is not kept for later", s.Service, p.notKept},
-		{"a call that is given up returns, and does not say it was not sent", s.Service, p.givenUp},
-		{"an error from the handler is no answer", s.Service, p.refusal},
-		{"a slow handler holds up nothing else", s.Service, p.slowHandler},
-		{"what was answered arrives although the driver closes", s.Service, p.lastAnswers},
+		{"every call gets the answer to its own request", s.Procedure, p.answers},
+		{"a call nobody answers ends", s.Procedure, p.nobody},
+		{"a request nobody takes is not kept for later", s.Procedure, p.notKept},
+		{"a call that is given up returns, and does not say it was not sent", s.Procedure, p.givenUp},
+		{"an error from the handler is no answer", s.Procedure, p.refusal},
+		{"a slow handler holds up nothing else", s.Procedure, p.slowHandler},
+		{"what was answered arrives although the driver closes", s.Procedure, p.lastAnswers},
 		{"what starts without a connection works once there is one", interrupted(either), p.connectedLater},
+		{"a driver that says that the connection is lost also says when it is back", interrupted(either), p.saysSo},
 		{"a lost connection ends no subscription and delays no message", interrupted(s.Topic), p.reconnected},
 		{"a retained topic keeps its last message through a lost connection", interrupted(s.Retained), p.kept},
-		{"a request is handled once at most, and never late, whatever becomes of the connection", interrupted(s.Service), p.handledOnce},
+		{"a request is handled once at most, and never late, whatever becomes of the connection", interrupted(s.Procedure), p.handledOnce},
 		{"a driver closes without a connection", interrupted(either), p.closedApart},
 		{"a driver that was never opened closes", either, p.neverOpened},
 	}
@@ -207,7 +211,7 @@ type pair[M, Req, Res any] struct {
 	id       string          // the label of the check
 	labelled context.Context // has it
 	stops    []func() error
-	serving  trouble // of every service
+	serving  trouble // of every procedure
 }
 
 // theOtherWay declares with the two programs in each other's place.
@@ -461,7 +465,7 @@ func (p *pair[M, Req, Res]) refusesRetained() {
 
 func (p *pair[M, Req, Res]) refusesPattern() {
 	ep := p.Topic
-	ep.Name = "/{any...}"
+	ep.Name = "{any...}"
 	p.refusesToRead(ep)
 }
 
@@ -491,10 +495,10 @@ func (p *pair[M, Req, Res]) pattern() {
 }
 
 func (p *pair[M, Req, Res]) answers() {
-	call := p.caller(p.Service)
-	p.serve(p.Service, p.answer)
+	call := p.caller(p.Procedure)
+	p.serve(p.Procedure, p.answer)
 	p.open()
-	p.connectService(call)
+	p.connectProcedure(call)
 
 	errs := make([]error, messages)
 	got, want := make([]*Res, messages), make([]*Res, messages)
@@ -515,10 +519,10 @@ func (p *pair[M, Req, Res]) answers() {
 	}
 }
 
-// nobody calls a service that b does not serve, although it serves another one.
+// nobody calls a procedure that b does not serve, although it serves another one.
 func (p *pair[M, Req, Res]) nobody() {
-	call := p.caller(another(p.Service))
-	p.serve(p.Service, p.answer)
+	call := p.caller(another(p.Procedure))
+	p.serve(p.Procedure, p.answer)
 	p.open()
 
 	ctx, cancel := p.within(p.Settle)
@@ -532,43 +536,43 @@ func (p *pair[M, Req, Res]) nobody() {
 // notKept makes request 1 before anybody serves it. A queue in between would have
 // it carried out whenever somebody does.
 func (p *pair[M, Req, Res]) notKept() {
-	call := p.caller(p.Service)
+	call := p.caller(p.Procedure)
 	var early atomic.Bool
-	p.serve(p.Service, func(req *Req) (*Res, error) {
+	p.serve(p.Procedure, func(req *Req) (*Res, error) {
 		if p.Equal(req, p.Request(1)) {
 			early.Store(true)
 		}
 		return p.Response(req), nil
 	})
 	p.openOne(p.a)
-	answer := p.background(call, p.Request(1))
-	time.Sleep(p.Settle)
+	first := p.background(call, p.Request(1))
+	p.sent(first)
 	p.openOne(p.b)
 
-	p.connectService(call)
+	p.connectProcedure(call)
 	time.Sleep(p.Settle)
-	_ = answer()
+	_ = p.giveUp(first)
 	if early.Load() {
 		p.t.Fatalf("a request from before there was anybody to take it was handled")
 	}
 }
 
 func (p *pair[M, Req, Res]) givenUp() {
-	call := p.caller(p.Service)
+	call := p.caller(p.Procedure)
 	block := newGate()
 	defer block.open()
-	p.serve(p.Service, func(req *Req) (*Res, error) {
+	p.serve(p.Procedure, func(req *Req) (*Res, error) {
 		if p.Equal(req, p.Request(1)) {
 			block.wait()
 		}
 		return p.Response(req), nil
 	})
 	p.open()
-	p.connectService(call)
+	p.connectProcedure(call)
 
-	answer := p.background(call, p.Request(1))
+	first := p.background(call, p.Request(1))
 	p.reached(block)
-	if err := answer(); !errors.Is(err, context.Canceled) || errors.Is(err, driver.ErrNotSent) {
+	if err := p.giveUp(first); !errors.Is(err, context.Canceled) || errors.Is(err, driver.ErrNotSent) {
 		p.t.Fatalf("the handler has the request, and it returned %v, which is not the error of its context alone", err)
 	}
 
@@ -578,31 +582,31 @@ func (p *pair[M, Req, Res]) givenUp() {
 }
 
 func (p *pair[M, Req, Res]) refusal() {
-	call := p.caller(p.Service)
+	call := p.caller(p.Procedure)
 	var refuse atomic.Bool
-	p.serve(p.Service, func(req *Req) (*Res, error) {
+	p.serve(p.Procedure, func(req *Req) (*Res, error) {
 		if refuse.Load() {
-			return nil, errors.New("no")
+			return nil, errAnother
 		}
 		return p.Response(req), nil
 	})
 	p.open()
-	p.connectService(call)
+	p.connectProcedure(call)
 
 	refuse.Store(true)
 	ctx, cancel := p.within(p.Settle)
 	defer cancel()
 	err := p.returns("the call", func() error { return call(ctx, p.Request(1), new(Res)) })
 	if !errors.Is(err, driver.ErrRefused) && !ended(ctx, err) || errors.Is(err, driver.ErrNotSent) {
-		p.t.Fatalf("it returned %v, which wraps neither driver.ErrRefused nor the error of its context", err)
+		p.t.Fatalf("it returned %v, which is neither driver.ErrRefused nor the error of its context alone", err)
 	}
 }
 
 func (p *pair[M, Req, Res]) slowHandler() {
-	call := p.caller(p.Service)
+	call := p.caller(p.Procedure)
 	block := newGate()
 	defer block.open()
-	p.serve(p.Service, func(req *Req) (*Res, error) {
+	p.serve(p.Procedure, func(req *Req) (*Res, error) {
 		if p.Equal(req, p.Request(1)) {
 			block.wait()
 		}
@@ -615,10 +619,10 @@ func (p *pair[M, Req, Res]) slowHandler() {
 		receive = p.subscriber(p.Topic, driver.Reading{})
 	}
 	p.open()
-	p.connectService(call)
+	p.connectProcedure(call)
 
-	answer := p.background(call, p.Request(1))
-	defer func() { _ = answer() }()
+	first := p.background(call, p.Request(1))
+	defer func() { _ = p.giveUp(first) }()
 	p.reached(block)
 	p.gets(call, p.Request(2))
 
@@ -631,11 +635,11 @@ func (p *pair[M, Req, Res]) slowHandler() {
 
 // lastAnswers closes the server as soon as it has answered.
 func (p *pair[M, Req, Res]) lastAnswers() {
-	call := p.caller(p.Service)
+	call := p.caller(p.Procedure)
 	block := newGate()
 	defer block.open()
 	var arrived atomic.Int32
-	served := p.serve(p.Service, func(req *Req) (*Res, error) {
+	served := p.serve(p.Procedure, func(req *Req) (*Res, error) {
 		if !p.Equal(req, p.Request(0)) {
 			arrived.Add(1)
 			block.wait()
@@ -643,7 +647,7 @@ func (p *pair[M, Req, Res]) lastAnswers() {
 		return p.Response(req), nil
 	})
 	p.open()
-	p.connectService(call)
+	p.connectProcedure(call)
 
 	called := make(chan error, messages)
 	for i := range messages {
@@ -667,12 +671,43 @@ func (p *pair[M, Req, Res]) lastAnswers() {
 
 // connectedLater starts both programs before there is a connection.
 func (p *pair[M, Req, Res]) connectedLater() {
-	use := p.both()
+	both := p.both()
 	mend := p.interrupt()
 	p.open()
-	works := use()
+	both.start()
 	mend()
-	works()
+	both.work()
+}
+
+// saysSo has nothing arrive once the connection is mended, so that nobody but the
+// driver can say that it is back.
+func (p *pair[M, Req, Res]) saysSo() {
+	both := p.both()
+	p.open()
+	both.start()
+	both.work()
+	both.r.Recover() // which leaves out what it said on the way there
+	p.serving.Recover()
+
+	mend := p.interrupt()
+	time.Sleep(p.Settle) // until the drivers know
+	receiving, serving := both.r.failing(), p.serving.failing()
+	mend()
+	if !receiving && !serving {
+		p.t.Skipf("the driver does not say that the connection is lost")
+	}
+	if !p.await(func() bool { return !both.r.failing() && !p.serving.failing() }) {
+		p.t.Fatalf("the connection is back, and the driver has not said so within %v%s%s", p.Patience, both.r.why(), p.serving.why())
+	}
+
+	// What is sent from then on arrives, so once is enough.
+	if receiving {
+		both.r.forget()
+		p.ready(both.send)
+		if !p.await(both.r.connected.Load) {
+			p.t.Fatalf("the driver has said that the connection is back, and what was sent after that did not arrive within %v", p.Patience)
+		}
+	}
 }
 
 func (p *pair[M, Req, Res]) reconnected() {
@@ -731,32 +766,33 @@ func (p *pair[M, Req, Res]) handledOnce() {
 		}
 		return p.Response(req), nil
 	}
-	call := p.caller(p.Service)
-	p.serve(p.Service, handle)
+	call := p.caller(p.Procedure)
+	p.serve(p.Procedure, handle)
 	// As in reconnected.
 	var callBack driver.Call
 	p.theOtherWay(func() {
-		callBack = p.caller(another(p.Service))
-		p.serve(another(p.Service), handle)
+		callBack = p.caller(another(p.Procedure))
+		p.serve(another(p.Procedure), handle)
 	})
 	p.open()
-	p.connectService(call)
-	p.connectService(callBack)
+	p.connectProcedure(call)
+	p.connectProcedure(callBack)
 
 	first := p.background(call, p.Request(1))
 	p.reached(block)
 	mend := p.interrupt()
 	time.Sleep(p.Settle) // until the drivers know
 	second, third := p.background(call, p.Request(2)), p.background(callBack, p.Request(2))
-	time.Sleep(p.Settle)
+	p.sent(second)
+	p.sent(third)
 	during.Store(0) // as in reconnected
 	mend()
 
-	p.connectService(call)
-	p.connectService(callBack)
+	p.connectProcedure(call)
+	p.connectProcedure(callBack)
 	block.open()
 	time.Sleep(p.Settle) // for what was held back
-	err, _, _ := first(), second(), third()
+	err, _, _ := p.giveUp(first), p.giveUp(second), p.giveUp(third)
 	switch n := before.Load(); {
 	case n > 1:
 		p.t.Fatalf("one request was handled %d times", n)
@@ -768,10 +804,10 @@ func (p *pair[M, Req, Res]) handledOnce() {
 }
 
 func (p *pair[M, Req, Res]) closedApart() {
-	use := p.both()
+	both := p.both()
 	p.open()
-	works := use()
-	works()
+	both.start()
+	both.work()
 
 	mend := p.interrupt()
 	defer mend()
@@ -781,33 +817,44 @@ func (p *pair[M, Req, Res]) closedApart() {
 
 func (p *pair[M, Req, Res]) neverOpened() { p.both() }
 
-// both declares a topic and a service, or whichever there is. use starts to
-// receive, and works waits until all of it does.
-func (p *pair[M, Req, Res]) both() (use func() (works func())) {
+// both is a topic and a procedure, or whichever there is.
+type both[M, Req, Res any] struct {
+	*pair[M, Req, Res]
+	send    driver.Send
+	receive driver.Receive
+	call    driver.Call
+	r       *recorder[M] // of the topic
+}
+
+func (p *pair[M, Req, Res]) both() *both[M, Req, Res] {
 	p.t.Helper()
-	var send driver.Send
-	var receive driver.Receive
-	var call driver.Call
+	b := &both[M, Req, Res]{pair: p, r: p.recorder()}
 	if p.Topic.Name != "" {
-		send, receive = p.publisher(p.Topic), p.subscriber(p.Topic, driver.Reading{})
+		b.send, b.receive = p.publisher(p.Topic), p.subscriber(p.Topic, driver.Reading{})
 	}
-	if p.Service.Name != "" {
-		call = p.caller(p.Service)
-		p.serve(p.Service, p.answer)
+	if p.Procedure.Name != "" {
+		b.call = p.caller(p.Procedure)
+		p.serve(p.Procedure, p.answer)
 	}
-	return func() func() {
-		var r *recorder[M]
-		if receive != nil {
-			r = p.start(receive)
-		}
-		return func() {
-			if r != nil {
-				p.connect(send, r)
-			}
-			if call != nil {
-				p.connectService(call)
-			}
-		}
+	return b
+}
+
+// start starts to receive.
+func (b *both[M, Req, Res]) start() {
+	b.t.Helper()
+	if b.receive != nil {
+		b.startInto(b.receive, b.r)
+	}
+}
+
+// work waits until all of it works.
+func (b *both[M, Req, Res]) work() {
+	b.t.Helper()
+	if b.receive != nil {
+		b.connect(b.send, b.r)
+	}
+	if b.call != nil {
+		b.connectProcedure(b.call)
 	}
 }
 
@@ -881,21 +928,57 @@ func (p *pair[M, Req, Res]) receive(receive driver.Receive, r *recorder[M]) (sto
 func (p *pair[M, Req, Res]) start(receive driver.Receive) *recorder[M] {
 	p.t.Helper()
 	r := p.recorder()
-	p.stops = append(p.stops, p.receive(receive, r))
+	p.startInto(receive, r)
 	return r
 }
 
-// background makes a call that waits for its answer until answer is called, which
-// gives it up and returns its error.
-func (p *pair[M, Req, Res]) background(call driver.Call, req *Req) (answer func() error) {
-	ctx, cancel := context.WithCancel(p.t.Context())
-	called := make(chan error, 1)
-	go func() { called <- call(ctx, req, new(Res)) }()
-	return func() error {
-		p.t.Helper()
-		cancel()
-		return p.returns("the call", func() error { return <-called })
+func (p *pair[M, Req, Res]) startInto(receive driver.Receive, r *recorder[M]) {
+	p.t.Helper()
+	p.stops = append(p.stops, p.receive(receive, r))
+}
+
+// errAnother is why a call is given up, and what a handler fails with. A program that
+// asks for several things ends one for what another came to, which says nothing about
+// the one it ends.
+var errAnother = fmt.Errorf("another request was %w", driver.ErrNotSent)
+
+// pending is a call that waits for its answer until it is given up.
+type pending struct {
+	begun, done chan struct{}
+	err         error // once it is done
+	cancel      func()
+}
+
+func (p *pair[M, Req, Res]) background(call driver.Call, req *Req) *pending {
+	ctx, cancel := context.WithCancelCause(p.t.Context())
+	c := &pending{begun: make(chan struct{}), done: make(chan struct{}), cancel: func() { cancel(errAnother) }}
+	go func() {
+		defer close(c.done)
+		close(c.begun)
+		c.err = call(ctx, req, new(Res))
+	}()
+	return c
+}
+
+// sent waits until the call has returned, or has had the time to reach whoever
+// there is. That time begins with the call: on a busy machine it can take longer than
+// Settle to get to that.
+func (p *pair[M, Req, Res]) sent(c *pending) {
+	<-c.begun
+	select {
+	case <-c.done:
+	case <-time.After(p.Settle):
 	}
+}
+
+// giveUp ends a call and returns its error.
+func (p *pair[M, Req, Res]) giveUp(c *pending) error {
+	p.t.Helper()
+	c.cancel()
+	return p.returns("the call", func() error {
+		<-c.done
+		return c.err
+	})
 }
 
 // ask makes a call, and gives it up before the check runs out of patience.
@@ -1003,7 +1086,7 @@ func (p *pair[M, Req, Res]) connect(send driver.Send, r *recorder[M]) {
 	time.Sleep(p.Settle)
 }
 
-func (p *pair[M, Req, Res]) connectService(call driver.Call) {
+func (p *pair[M, Req, Res]) connectProcedure(call driver.Call) {
 	p.t.Helper()
 	var why error
 	if !p.await(func() bool {
@@ -1115,7 +1198,8 @@ func (p *pair[M, Req, Res]) await(ok func() bool) bool {
 	return false
 }
 
-// trouble keeps the last thing a driver reported to have gone wrong.
+// trouble keeps the last thing a driver reported to have gone wrong, until it
+// reports that all is well.
 type trouble struct {
 	mu   sync.Mutex
 	last error
@@ -1126,6 +1210,15 @@ func (t *trouble) Fail(err error) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	t.last = err
+}
+
+// Recover implements [driver.Sink] and [driver.Handler].
+func (t *trouble) Recover() { t.Fail(nil) }
+
+func (t *trouble) failing() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.last != nil
 }
 
 // why ends the message of a failure with what went wrong on the way.
@@ -1214,7 +1307,7 @@ func (r *recorder[M]) Deliver(m driver.Message) {
 // forget has the recorder start again.
 func (r *recorder[M]) forget() {
 	r.connected.Store(false)
-	r.Fail(nil)
+	r.Recover()
 	r.received.Lock()
 	defer r.received.Unlock()
 	r.got = nil

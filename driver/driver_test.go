@@ -15,27 +15,31 @@ func TestMatch(t *testing.T) {
 		pattern, name string
 		want          bool
 	}{
-		{"/room/light", "/room/light", true},
-		{"/room/light", "/room/heater", false},
-		{"/room/light", "/room", false},
-		{"/room", "/room/light", false},
-		{"/room/", "/room", false},
-		{"/room", "/room/", false},
+		{"room/light", "room/light", true},
+		{"room/light", "room/heater", false},
+		{"room/light", "room", false},
+		{"room", "room/light", false},
+		{"room/", "room", false},
+		{"room", "room/", false},
 
-		{"/room/{id}/light", "/room/3/light", true},
-		{"/room/{id}/light", "/room/3/heater", false},
-		{"/room/{id}/light", "/room//light", false},
-		{"/room/{id}/light", "/room/3", false},
+		{"room/{id}/light", "room/3/light", true},
+		{"room/{id}/light", "room/3/heater", false},
+		{"room/{id}/light", "room//light", false},
+		{"room/{id}/light", "room/3", false},
+		{"room/{id}", "room/3", true},
+		{"room/{id}", "room/3/light", false},
+		{"room/{id}", "room", false},
+		{"{a}/{b}", "room/3", true},
+
 		{"/room/{id}", "/room/3", true},
-		{"/room/{id}", "/room/3/light", false},
-		{"/room/{id}", "/room", false},
-		{"/{a}/{b}", "/room/3", true},
+		{"room/{id}", "/room/3", false},
+		{"{a}/{b}", "/room", false},
 
-		{"/room/{rest...}", "/room/3/light", true},
-		{"/room/{rest...}", "/room/3", true},
-		{"/room/{rest...}", "/room/", false},
-		{"/room/{rest...}", "/room", false},
-		{"/room/{rest...}", "/hall/3", false},
+		{"room/{rest...}", "room/3/light", true},
+		{"room/{rest...}", "room/3", true},
+		{"room/{rest...}", "room/", false},
+		{"room/{rest...}", "room", false},
+		{"room/{rest...}", "hall/3", false},
 	} {
 		t.Run(c.pattern+" and "+c.name, func(t *testing.T) {
 			require.Equal(t, c.want, driver.Match(c.pattern, c.name))
@@ -45,8 +49,8 @@ func TestMatch(t *testing.T) {
 
 func TestIsPattern(t *testing.T) {
 	x := require.New(t)
-	x.True(driver.IsPattern("/room/{id}/light"))
-	x.False(driver.IsPattern("/room/3/light"))
+	x.True(driver.IsPattern("room/{id}/light"))
+	x.False(driver.IsPattern("room/3/light"))
 }
 
 type reading struct{ Celsius float64 }
@@ -57,11 +61,11 @@ func TestJSON(t *testing.T) {
 		data, err := driver.JSON.Marshal(&reading{Celsius: 21.5})
 		x.NoError(err)
 
-		m := driver.Encoded{Topic: "/temperature", Data: data, Codec: driver.JSON}
+		m := driver.Encoded{Topic: "temperature", Data: data, Codec: driver.JSON}
 		var got reading
 		x.NoError(m.Decode(&got))
 		x.Equal(reading{Celsius: 21.5}, got)
-		x.Equal("/temperature", m.Name())
+		x.Equal("temperature", m.Name())
 	})
 	t.Run("what is not a message is an error", func(t *testing.T) {
 		m := driver.Encoded{Data: []byte("{"), Codec: driver.JSON}

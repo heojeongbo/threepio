@@ -19,23 +19,23 @@ import (
 func isValve(ep threepio.Endpoint) bool { return strings.Contains(ep.Name, "/valve/") }
 
 func TestMux_Conforms(t *testing.T) {
-	// Topics on one network, and the service on another.
+	// Topics on one network, and the procedure on another.
 	drivertest.Suite[reading, valveRequest, valveResponse]{
 		Pair: func(testing.TB) (a, b driver.Driver) {
-			topics, services := memory.NewNetwork(driver.JSON), memory.NewNetwork(driver.JSON)
+			topics, procedures := memory.NewNetwork(driver.JSON), memory.NewNetwork(driver.JSON)
 			end := func() driver.Driver {
-				return threepio.Mux(topics.Driver(), threepio.Route{Match: isValve, Driver: services.Driver()})
+				return threepio.Mux(topics.Driver(), threepio.Route{Match: isValve, Driver: procedures.Driver()})
 			}
 			return end(), end()
 		},
-		Topic:    driver.Endpoint(temperature),
-		Retained: driver.Endpoint(door),
-		Pattern:  driver.Endpoint{Name: "/{where}/temperature"},
-		Message:  func(i int) *reading { return &reading{i} },
-		Service:  driver.Endpoint(setValve),
-		Request:  func(i int) *valveRequest { return &valveRequest{i} },
-		Response: func(req *valveRequest) *valveResponse { return (*valveResponse)(req) },
-		Settle:   5 * time.Millisecond,
+		Topic:     driver.Endpoint(temperature),
+		Retained:  driver.Endpoint(door),
+		Pattern:   driver.Endpoint{Name: "{where}/temperature"},
+		Message:   func(i int) *reading { return &reading{i} },
+		Procedure: driver.Endpoint(setValve),
+		Request:   func(i int) *valveRequest { return &valveRequest{i} },
+		Response:  func(req *valveRequest) *valveResponse { return (*valveResponse)(req) },
+		Settle:    5 * time.Millisecond,
 	}.Run(t)
 }
 
@@ -59,10 +59,10 @@ func TestMux(t *testing.T) {
 		threepio.NewClient(n, setValve, time.Second)
 		threepio.Handle(n, setValve, set)
 		x.Equal([]string{
-			"fallback /greenhouse/temperature",
-			"third /greenhouse/door",
-			"first /greenhouse/valve/set",
-			"first /greenhouse/valve/set",
+			"fallback greenhouse/temperature",
+			"third greenhouse/door",
+			"first greenhouse/valve/set",
+			"first greenhouse/valve/set",
 		}, used.all())
 	})
 	t.Run("what fails on one transport is not tried on another", func(t *testing.T) {

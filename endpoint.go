@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"github.com/heojeongbo/threepio/driver"
@@ -20,6 +21,7 @@ var (
 	errNoName     = errors.New("it has no name")
 	errPattern    = errors.New("a pattern stands for several names, and can only be read as a stream")
 	errEvery      = errors.New("only a topic that is read has a use for Every")
+	errNoLast     = errors.New("a procedure has no last message to keep, so it cannot be Retained")
 	errNilMessage = errors.New("there is no message")
 )
 
@@ -33,38 +35,54 @@ type endpoint struct {
 	// cause is why the endpoint cannot be used, nil while it can.
 	cause atomic.Pointer[error]
 
-	// failing is set from the time Hooks.Failing is told until something works.
-	failing atomic.Bool
+	// lost is the transport's trouble: nothing arrives, or answers do not leave.
+	// wrong is the program's: it can make nothing of what arrives. They end without
+	// each other, since a request handled well does not bring a connection back.
+	lost, wrong trouble
+
+	// telling is held while either changes and the hook for that is told, so that
+	// what the hooks hear of one endpoint is in the order in which it happened.
+	telling sync.Mutex
 }
 
-// declare has do declare ep on the driver, if check finds nothing wrong with what
-// the program asks for. What goes wrong is for Open to tell, and only after Open
-// there is nobody but the hook to tell it.
-func (n *Node) declare(op string, ep Endpoint, opts []Option, check, do func(e *endpoint) error) *endpoint {
+// trouble is what was said last of something that goes wrong, or nil while
+// nothing does.
+type trouble = atomic.Pointer[error]
+
+func newEndpoint(n *Node, op string, ep Endpoint, opts []Option) *endpoint {
 	e := &endpoint{n: n, op: op, ep: ep}
 	for _, opt := range opts {
 		opt(&e.options)
 	}
-	if inTime := n.add(e, check, do); !inTime {
+	return e
+}
+
+// declare has do declare e on the driver, if check finds nothing wrong with what
+// the program asks for. What goes wrong is for Open to tell, and only after Open
+// there is nobody but the hook to tell it.
+//
+// Whatever has e has to be complete before that: once it is declared, an Open that
+// runs at the same time may start to use it.
+func (e *endpoint) declare(check, do func() error) {
+	if inTime := e.n.add(e, check, do); !inTime {
 		e.unavailable()
 	}
-	return e
 }
 
 // add does what declare says, with n.mu held. inTime is false if that is not
 // possible any more.
-func (n *Node) add(e *endpoint, check, do func(e *endpoint) error) (inTime bool) {
+func (n *Node) add(e *endpoint, check, do func() error) (inTime bool) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	if err := n.phase.declarable(); err != nil {
 		e.cause.Store(&err)
 		return false
 	}
-	err := cmp.Or(wellFormed(e.ep.Name), check(e))
+	err := cmp.Or(wellFormed(e.ep.Name), check())
 	if err != nil {
 		e.optional = false // it would be as wrong on any other transport
 	} else {
-		err = do(e)
+		err = do()
 	}
 	if err != nil {
 		e.refuse(err)
@@ -115,18 +133,39 @@ func (e *endpoint) unavailable() {
 	}
 }
 
-// fails tells the hook, unless the endpoint was failing already, or the node is
-// closing, which ends whatever is still in progress.
-func (e *endpoint) fails(err error) {
-	if e.n.ctx.Err() != nil || e.failing.Swap(true) {
+func (e *endpoint) failing() bool { return e.lost.Load() != nil || e.wrong.Load() != nil }
+
+// fails records err as the trouble t of e, and tells the hook unless e was
+// failing already. A node that closes ends whatever is still in progress, which has
+// not failed.
+func (e *endpoint) fails(t *trouble, err error) {
+	e.telling.Lock()
+	defer e.telling.Unlock()
+	if e.n.ctx.Err() != nil {
 		return
 	}
-	if h := e.n.Hooks.Failing; h != nil {
+	known := e.failing()
+	t.Store(&err)
+	if h := e.n.Hooks.Failing; h != nil && !known {
 		h(e.ep, e.wrap(err))
 	}
 }
 
-func (e *endpoint) works() { e.failing.Store(false) }
+// works ends the trouble t of e, if said still is the last that was said of it,
+// and tells the hook if e does not fail in the other way either.
+func (e *endpoint) works(t *trouble, said *error) {
+	if said == nil {
+		return // as nearly always, which makes this all that it costs a message
+	}
+	e.telling.Lock()
+	defer e.telling.Unlock()
+	if !t.CompareAndSwap(said, nil) || e.failing() || e.n.ctx.Err() != nil {
+		return
+	}
+	if h := e.n.Hooks.Recovered; h != nil {
+		h(e.ep)
+	}
+}
 
 // enter counts a use of the endpoint that sends something, as [Node.enter]
 // does. If it fails, nothing has been sent.
@@ -163,4 +202,12 @@ func (e *endpoint) unread() error {
 		return errEvery
 	}
 	return e.concrete()
+}
+
+// procedure refuses what only a topic can have.
+func (e *endpoint) procedure() error {
+	if e.ep.Retained {
+		return errNoLast
+	}
+	return e.unread()
 }

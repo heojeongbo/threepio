@@ -11,6 +11,7 @@ var (
 	// sent is entitled to send it again.
 	ErrNotSent = errors.New("not sent")
 
-	// ErrRefused says that the other side answered a request with an error.
+	// ErrRefused says that the other side answered a request with an error. It may
+	// have done some of what it was asked for, or all of it.
 	ErrRefused = errors.New("refused")
 )

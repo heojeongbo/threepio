@@ -2,9 +2,11 @@ package threepio_test
 
 import (
 	"errors"
+	"runtime"
 	"testing"
 	"testing/synctest"
 	"time"
+	"weak"
 
 	"github.com/stretchr/testify/require"
 
@@ -70,9 +72,9 @@ func TestStream_Subscribe(t *testing.T) {
 	t.Run("on a retained topic the last message comes first", func(t *testing.T) {
 		x := require.New(t)
 		a, b := newPair(t)
-		of1 := threepio.NewPublisher(a, door.Under("/house/1"))
-		of2 := threepio.NewPublisher(a, door.Under("/house/2"))
-		s := threepio.NewStream(b, door.Under("/house/{id}"))
+		of1 := threepio.NewPublisher(a, door.Under("house/1"))
+		of2 := threepio.NewPublisher(a, door.Under("house/2"))
+		s := threepio.NewStream(b, door.Under("house/{id}"))
 		open(t, a, b)
 		send(t, of1, position{Open: false})
 		send(t, of2, position{Open: false})
@@ -85,10 +87,10 @@ func TestStream_Subscribe(t *testing.T) {
 		second, err := s.Subscribe(8)
 		x.NoError(err)
 		m := <-second.C
-		x.Equal("/house/2/greenhouse/door", m.Name, "the one that has not changed since")
+		x.Equal("house/2/greenhouse/door", m.Name, "the one that has not changed since")
 		x.Equal(&position{Open: false}, m.Value)
 		m = <-second.C
-		x.Equal("/house/1/greenhouse/door", m.Name)
+		x.Equal("house/1/greenhouse/door", m.Name)
 		x.Equal(&position{Open: true}, m.Value)
 	})
 	t.Run("what was kept is forgotten while nobody reads", func(t *testing.T) {
@@ -123,12 +125,34 @@ func TestStream_Subscribe(t *testing.T) {
 
 		_, err := s.Subscribe(1)
 		x.ErrorIs(err, errFault)
-		x.EqualError(err, `threepio: subscribe "/greenhouse/temperature": fault`)
+		x.EqualError(err, `threepio: subscribe "greenhouse/temperature": fault`)
 		x.NoError(s.Err(), "it is not given up")
 
 		fault = nil
 		_, err = s.Subscribe(1)
 		x.NoError(err)
+	})
+	t.Run("what arrived before it could not is not kept for that", func(t *testing.T) {
+		x := require.New(t)
+		fault := errFault
+		n := newFaulty(t, faulty.Driver{OnReceive: func(next driver.Receive) driver.Receive {
+			return func(s driver.Sink) (func() error, error) {
+				if fault != nil {
+					s.Deliver(driver.Encoded{Topic: door.Name, Data: []byte(`{"Open":true}`), Codec: driver.JSON})
+					return nil, fault
+				}
+				return next(s)
+			}
+		}})
+		s := threepio.NewStream(n, door)
+		open(t, n)
+		_, err := s.Subscribe(1)
+		x.ErrorIs(err, errFault)
+
+		fault = nil
+		sub, err := s.Subscribe(1)
+		x.NoError(err)
+		x.Empty(queued(sub), "the door may have closed since")
 	})
 	t.Run("the last to leave hears that stopping went wrong", func(t *testing.T) {
 		x := require.New(t)
@@ -233,9 +257,9 @@ func TestEvery(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			x := require.New(t)
 			a, b := newPair(t)
-			one := threepio.NewPublisher(a, temperature.Under("/house/1"))
-			other := threepio.NewPublisher(a, temperature.Under("/house/2"))
-			s := threepio.NewStream(b, temperature.Under("/house/{id}"), threepio.Every(time.Second))
+			one := threepio.NewPublisher(a, temperature.Under("house/1"))
+			other := threepio.NewPublisher(a, temperature.Under("house/2"))
+			s := threepio.NewStream(b, temperature.Under("house/{id}"), threepio.Every(time.Second))
 			open(t, a, b)
 			sub, err := s.Subscribe(10)
 			x.NoError(err)
@@ -283,24 +307,57 @@ func TestEvery(t *testing.T) {
 		})
 	})
 	t.Run("what waits is forgotten when nobody reads any more", func(t *testing.T) {
-		synctest.Test(t, func(t *testing.T) {
-			x := require.New(t)
-			a, b := newPair(t)
-			p := threepio.NewPublisher(a, temperature)
-			s := threepio.NewStream(b, temperature, threepio.Every(time.Second))
-			open(t, a, b)
-			sub, err := s.Subscribe(10)
-			x.NoError(err)
-			send(t, p, reading{1})
-			send(t, p, reading{2})
-			x.NoError(sub.Close())
+		type subscribe = func(buffer int) (*threepio.Subscription[reading], error)
+		for name, declare := range map[string]func(n *threepio.Node) subscribe{
+			"a stream": func(n *threepio.Node) subscribe {
+				return threepio.NewStream(n, temperature, threepio.Every(time.Second)).Subscribe
+			},
+			"a state, which goes on without": func(n *threepio.Node) subscribe {
+				return threepio.NewState(n, temperature, time.Minute, threepio.Every(time.Second)).Subscribe
+			},
+		} {
+			t.Run(name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					x := require.New(t)
+					a, b := newPair(t)
+					p := threepio.NewPublisher(a, temperature)
+					subscribe := declare(b)
+					open(t, a, b)
+					sub, err := subscribe(10)
+					x.NoError(err)
+					send(t, p, reading{1})
+					send(t, p, reading{2})
+					x.NoError(sub.Close())
 
-			sub, err = s.Subscribe(10)
+					sub, err = subscribe(10)
+					x.NoError(err)
+					send(t, p, reading{3})
+					x.Equal([]reading{{3}}, queued(sub), "nobody has read one just now")
+					x.Empty(later(sub, time.Minute))
+				})
+			})
+		}
+	})
+	t.Run("what waits is let go of when the node closes", func(t *testing.T) {
+		x := require.New(t)
+		waiting := func() weak.Pointer[[128]int] {
+			a, b := newPair(t)
+			large := threepio.Topic[[128]int]{Name: "greenhouse/image"}
+			p := threepio.NewPublisher(a, large)
+			s := threepio.NewState(b, large, time.Minute, threepio.Every(time.Hour))
+			open(t, a, b)
+			sub, err := s.Subscribe(1)
 			x.NoError(err)
-			send(t, p, reading{3})
-			x.Equal([]reading{{3}}, queued(sub), "nobody has read one just now")
-			x.Empty(later(sub, time.Minute))
-		})
+			send(t, p, [128]int{1})
+			send(t, p, [128]int{2})
+			x.Len(queued(sub), 1)
+			v, ok := s.Get()
+			x.True(ok)
+			x.NoError(b.Close())
+			return weak.Make(v)
+		}()
+		runtime.GC()
+		x.Nil(waiting.Value(), "and not an hour later")
 	})
 }
 
@@ -315,12 +372,16 @@ func (d *readings) DeclareSubscriber(ep driver.Endpoint, r driver.Reading) (driv
 	return driver.DeclareSubscriber(d.Driver, ep, r)
 }
 
-func TestHooks_Failing(t *testing.T) {
-	t.Run("what goes on failing is said once", func(t *testing.T) {
+func TestHooks(t *testing.T) {
+	const (
+		failing = `threepio: subscribe "greenhouse/temperature": fault`
+		again   = "greenhouse/temperature works again"
+	)
+	t.Run("what goes on failing is said once, and that it works again too", func(t *testing.T) {
 		x := require.New(t)
-		var failing log
+		var said log
 		a, b := newPair(t)
-		b.Hooks.Failing = failing.add
+		b.Hooks = said.trouble()
 		// The other side means something else by it.
 		wrong := threepio.NewPublisher(a, threepio.Topic[[]string]{Name: temperature.Name})
 		right := threepio.NewPublisher(a, temperature)
@@ -329,52 +390,120 @@ func TestHooks_Failing(t *testing.T) {
 
 		send(t, wrong, []string{"warm"})
 		send(t, wrong, []string{"warm"})
-		x.Len(failing.all(), 1)
-		x.Contains(failing.all()[0], `threepio: subscribe "/greenhouse/temperature": decode the message: json: cannot unmarshal array`)
+		x.Len(said.all(), 1)
+		undecoded := said.all()[0]
+		x.Contains(undecoded, `threepio: subscribe "greenhouse/temperature": decode the message: json: cannot unmarshal array`)
 		_, ok := s.Get()
 		x.False(ok, "it is not a message")
 
 		send(t, right, reading{21})
-		x.Len(failing.all(), 1)
+		send(t, right, reading{21})
 		send(t, wrong, []string{"warm"})
-		x.Len(failing.all(), 2, "it had worked in between")
+		x.Equal([]string{undecoded, again, undecoded}, said.all())
 		v, _ := s.Get()
 		x.Equal(&reading{21}, v, "the last one that made sense")
 	})
-	t.Run("the transport says so too", func(t *testing.T) {
-		x := require.New(t)
-		var failing log
-		fail := true
+
+	// receiving returns publishers of messages that make sense and of ones that do not,
+	// and what the driver has to tell the node that receives them.
+	type words = []string
+	receiving := func(t *testing.T, hooks threepio.Hooks) (right *threepio.Publisher[reading], wrong *threepio.Publisher[words], s driver.Sink) {
 		net := memory.NewNetwork(driver.JSON)
 		a := newNode(t, net.Driver())
-		b := newNode(t, faulty.Driver{OnReceive: faulty.Deliver(func(s driver.Sink, m driver.Message) {
-			if fail {
-				s.Fail(errFault)
-				return
+		b := newNode(t, faulty.Driver{OnReceive: func(next driver.Receive) driver.Receive {
+			return func(sink driver.Sink) (func() error, error) {
+				s = sink
+				return next(sink)
 			}
-			s.Deliver(m)
-		})}.On(net.Driver()))
-		b.Hooks.Failing = failing.add
-		p := threepio.NewPublisher(a, temperature)
+		}}.On(net.Driver()))
+		b.Hooks = hooks
+		right = threepio.NewPublisher(a, temperature)
+		wrong = threepio.NewPublisher(a, threepio.Topic[words]{Name: temperature.Name})
 		threepio.NewState(b, temperature, time.Minute)
 		open(t, a, b)
+		return right, wrong, s
+	}
+	t.Run("the transport says so too", func(t *testing.T) {
+		x := require.New(t)
+		var said log
+		right, _, s := receiving(t, said.trouble())
+		s.Recover()
+		x.Empty(said.all(), "nothing was wrong")
 
-		send(t, p, reading{20})
-		send(t, p, reading{20})
-		x.Equal([]string{`threepio: subscribe "/greenhouse/temperature": fault`}, failing.all())
+		s.Fail(errFault)
+		s.Fail(errFault)
+		s.Recover()
+		s.Recover()
+		x.Equal([]string{failing, again}, said.all())
 
-		fail = false
-		send(t, p, reading{21})
-		fail = true
-		send(t, p, reading{21})
-		x.Len(failing.all(), 2)
+		s.Fail(errFault)
+		send(t, right, reading{21})
+		x.Equal([]string{failing, again, failing, again}, said.all(), "a message that arrives says as much")
+	})
+	t.Run("it works again when nothing is wrong any more", func(t *testing.T) {
+		x := require.New(t)
+		var said log
+		right, wrong, s := receiving(t, said.trouble())
+		send(t, wrong, words{"warm"})
+		s.Fail(errFault)
+		s.Recover()
+		x.Len(said.all(), 1, "what arrives still makes no sense")
+		send(t, right, reading{21})
+		x.Len(said.all(), 2)
+		x.Equal(again, said.all()[1])
+
+		s.Fail(errFault)
+		send(t, wrong, words{"warm"})
+		x.Equal([]string{failing, again, said.all()[0]}, said.all()[2:], "it arrives, for one thing")
+	})
+	t.Run("the topics of a pattern do not speak for each other", func(t *testing.T) {
+		x := require.New(t)
+		var said log
+		a, b := newPair(t)
+		b.Hooks = said.trouble()
+		north := threepio.NewPublisher(a, temperature.Under("house/north"))
+		south := threepio.NewPublisher(a, temperature.Under("house/south"))
+		southWrong := threepio.NewPublisher(a, threepio.Topic[words](temperature).Under("house/south"))
+		all := threepio.NewStream(b, temperature.Under("house/{name}"))
+		open(t, a, b)
+		_, err := all.Subscribe(1)
+		x.NoError(err)
+
+		for range 3 {
+			send(t, southWrong, words{"warm"})
+			send(t, north, reading{21})
+		}
+		x.Len(said.all(), 1)
+		x.Contains(said.all()[0], `threepio: subscribe "house/south/greenhouse/temperature": decode the message: json: cannot`)
+
+		send(t, south, reading{21})
+		send(t, south, reading{21})
+		x.Equal([]string{"house/south/greenhouse/temperature works again"}, said.all()[1:])
+	})
+	t.Run("a node that closes says neither", func(t *testing.T) {
+		x := require.New(t)
+		var said log
+		n := newFaulty(t, faulty.Driver{OnReceive: func(next driver.Receive) driver.Receive {
+			return func(s driver.Sink) (func() error, error) {
+				stop, err := next(s)
+				s.Fail(errFault)
+				return func() error {
+					s.Recover()
+					s.Fail(errFault)
+					return stop()
+				}, err
+			}
+		}})
+		n.Hooks = said.trouble()
+		threepio.NewState(n, temperature, time.Minute)
+		open(t, n)
+		x.NoError(n.Close())
+		x.Equal([]string{failing}, said.all())
 	})
 	t.Run("nobody has to listen", func(t *testing.T) {
-		a, b := newPair(t)
-		p := threepio.NewPublisher(a, threepio.Topic[[]string]{Name: temperature.Name})
-		threepio.NewState(b, temperature, time.Minute)
-		open(t, a, b)
-		send(t, p, []string{"warm"})
+		right, wrong, _ := receiving(t, threepio.Hooks{})
+		send(t, wrong, words{"warm"})
+		send(t, right, reading{21})
 	})
 }
 

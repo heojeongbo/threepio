@@ -3,16 +3,19 @@
 // It is the driver that docs/DRIVERS.md walks through, and small enough to
 // read in one go. It does what UDP does and no more: there is nobody in between
 // to keep a last message, so it refuses a retained topic, and nothing pairs an
-// answer with a request, so it has no services.
+// answer with a request, so it has no procedures.
 package udp
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"sync"
+	"time"
 
 	"github.com/heojeongbo/threepio/driver"
 )
@@ -27,6 +30,7 @@ type udp struct {
 	conn net.PacketConn
 	peer net.Addr
 
+	writing chan struct{} // has room for the one that writes
 	reading sync.WaitGroup
 
 	// mu is held while a message is delivered, so that stopping a subscription
@@ -47,7 +51,12 @@ var (
 
 // New returns a driver that sends to peer and receives on conn, which it closes.
 func New(conn net.PacketConn, peer net.Addr) driver.Driver {
-	return &udp{conn: conn, peer: peer, subs: map[*subscription]struct{}{}}
+	return &udp{
+		conn:    conn,
+		peer:    peer,
+		writing: make(chan struct{}, 1),
+		subs:    map[*subscription]struct{}{},
+	}
 }
 
 func (d *udp) Open(context.Context) error {
@@ -65,16 +74,42 @@ func (d *udp) DeclarePublisher(ep driver.Endpoint) (driver.Send, error) {
 	if ep.Retained {
 		return nil, errRetained
 	}
-	return func(_ context.Context, v any) error {
+	return func(ctx context.Context, v any) error {
 		message, err := driver.JSON.Marshal(v)
 		if err != nil {
 			return fmt.Errorf("%w: encode the message: %w", driver.ErrNotSent, err)
 		}
 		// It cannot fail: a string and valid JSON.
 		data, _ := json.Marshal(packet{Topic: ep.Name, Message: message})
-		_, err = d.conn.WriteTo(data, d.peer)
-		return err
+		return d.write(ctx, data)
 	}, nil
+}
+
+// write sends one datagram, or gives up when ctx ends. A socket whose buffer is full
+// has whoever writes wait, and only a deadline ends that. The socket has one for
+// everybody, so they write one at a time.
+func (d *udp) write(ctx context.Context, data []byte) error {
+	select {
+	case d.writing <- struct{}{}:
+		defer func() { <-d.writing }()
+	case <-ctx.Done():
+		return fmt.Errorf("%w: %w", driver.ErrNotSent, ctx.Err())
+	}
+
+	over := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(over)
+		_ = d.conn.SetWriteDeadline(time.Now())
+	})
+	_, err := d.conn.WriteTo(data, d.peer)
+	if !stop() {
+		<-over
+		_ = d.conn.SetWriteDeadline(time.Time{}) // the next one has a ctx of its own
+	}
+	if errors.Is(err, os.ErrDeadlineExceeded) { // a datagram leaves as a whole or not at all
+		return fmt.Errorf("%w: %w", driver.ErrNotSent, cmp.Or(ctx.Err(), err))
+	}
+	return err
 }
 
 var errRetained = fmt.Errorf("nobody keeps the last message of a topic: %w", errors.ErrUnsupported)

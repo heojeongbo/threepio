@@ -10,6 +10,8 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/heojeongbo/threepio"
+	"github.com/heojeongbo/threepio/driver"
+	"github.com/heojeongbo/threepio/internal/faulty"
 )
 
 func TestState_Get(t *testing.T) {
@@ -66,6 +68,23 @@ func TestState_Get(t *testing.T) {
 			x.True(ok)
 			x.Equal(&position{Open: true}, v)
 		})
+	})
+	t.Run("what arrived before the topic could not be received is not its state", func(t *testing.T) {
+		x := require.New(t)
+		n := newFaulty(t, faulty.Driver{OnReceive: func(driver.Receive) driver.Receive {
+			return func(s driver.Sink) (func() error, error) {
+				s.Deliver(driver.Encoded{Topic: door.Name, Data: []byte(`{"Open":true}`), Codec: driver.JSON})
+				return nil, errFault
+			}
+		}})
+		s := threepio.NewState(n, door, threepio.NeverStale, threepio.Optional())
+		open(t, n)
+		x.ErrorIs(s.Err(), errFault)
+		_, ok := s.Get()
+		x.False(ok)
+		x.NoError(n.Close())
+		_, ok = s.Last()
+		x.False(ok)
 	})
 	t.Run("a node that is closed has no idea", func(t *testing.T) {
 		x := require.New(t)
@@ -140,7 +159,7 @@ func TestState_Wait(t *testing.T) {
 		cancel(why)
 		_, err := s.Wait(ctx, time.Time{})
 		x.ErrorIs(err, why)
-		x.EqualError(err, `threepio: subscribe "/greenhouse/temperature": the window was closed`)
+		x.EqualError(err, `threepio: subscribe "greenhouse/temperature": the window was closed`)
 	})
 	t.Run("it ends with the node", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
