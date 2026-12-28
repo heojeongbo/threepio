@@ -17,23 +17,16 @@ its own, says of a failed request what is known about it, and closes it all in o
 ## One boundary
 
 ```mermaid
-flowchart LR
+flowchart TB
     main["main"]
-    subgraph programs["knows no transport"]
-        program["your program"]
-        contract["your contract<br/>Topic, Procedure"]
-        threepio["threepio<br/>State, Stream, Publisher,<br/>Client, Handle"]
-    end
+    program["your program<br/>and its contract<br/>know no transport"]
+    threepio["threepio<br/>State, Stream, Publisher,<br/>Client, Handle"]
+    adapter["a driver<br/>knows no program"]
     driver["package driver<br/>what a transport has to do"]
-    subgraph transports["knows no program"]
-        adapter["a driver"]
-        client["the client library<br/>of its transport"]
-    end
+    client["the client library<br/>of its transport"]
     main --> program
     main --> adapter
-    program --> contract
     program --> threepio
-    contract --> threepio
     threepio --> driver
     adapter --> driver
     adapter --> client
