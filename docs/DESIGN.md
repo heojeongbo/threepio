@@ -104,27 +104,26 @@ is open, so a driver has no other order to be ready for:
 
 ```mermaid
 stateDiagram-v2
-    direction LR
     [*] --> declaring : New
     declaring --> opening : Open
     opening --> open : all it needs can be used
+    open --> closed : Close
     opening --> closed : something cannot, or Close
     declaring --> closed : Close
-    open --> closed : Close
     closed --> [*]
 ```
 
 **Opening** finds what cannot work, all of it at once:
 
 ```mermaid
-flowchart LR
-    declared["an endpoint<br/>is declared"] --> right{"does the<br/>declaration<br/>make sense?"}
+flowchart TB
+    declared["an endpoint is declared"] --> right{"does the<br/>declaration<br/>make sense?"}
     right -- "yes" --> able{"can this<br/>transport<br/>do it?"}
-    able -- "yes" --> usable["it can be used<br/>once Open returns"]
+    right -- "no" --> fails["Open fails,<br/>and names them all"]
     able -- "no" --> optional{"is it<br/>Optional?"}
+    able -- "yes" --> usable["it can be used<br/>once Open returns"]
+    optional -- "no" --> fails
     optional -- "yes" --> without["Open succeeds without it,<br/>and tells Hooks.Unavailable"]
-    optional -- "no" --> fails["Open fails,<br/>and names them all"]
-    right -- "no" --> fails
 ```
 
 **A message** is decoded once, however many read it, and the driver waits for none

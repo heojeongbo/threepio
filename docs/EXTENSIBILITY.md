@@ -12,18 +12,16 @@ Whatever has a + here comes from outside, and what is already there stays as it
 is:
 
 ```mermaid
-flowchart LR
+flowchart TB
     subgraph program["your program"]
-        contract["the contract<br/>+ a topic, a service"]
-        reader["what it declares<br/>+ a reader of your own"]
+        direction LR
+        contract["the contract<br/>+ a topic, a service"] --> reader["what it declares<br/>+ a reader of your own"]
     end
-    node["nodes<br/>+ one for each peer"]
-    layer["layers<br/>+ log, count, trace, forbid"]
-    mux["Mux<br/>+ a route"]
-    drivers["drivers<br/>+ another transport"]
-    codec["codecs<br/>+ another encoding"]
-    contract --> reader --> node --> layer --> mux --> drivers
-    codec -.-> drivers
+    program --> node["nodes<br/>+ one for each peer"]
+    node --> layer["layers<br/>+ log, count, trace, forbid"]
+    layer --> mux["Mux<br/>+ a route"]
+    mux --> drivers["drivers<br/>+ another transport"]
+    codec["codecs<br/>+ another encoding"] -.-> drivers
 ```
 
 | To | write | and change |
@@ -63,8 +61,8 @@ each is written once for all transports, and they go together in any order:
 ```mermaid
 flowchart LR
     node["Node"] --> counts["a layer<br/>that counts"] --> mux["Mux"]
-    mux -- "the valve" --> newer["the newer driver"]
     mux -- "everything else" --> forbids["a layer that<br/>forbids sending"] --> older["the older driver"]
+    mux -- "the valve" --> newer["the newer driver"]
 ```
 
 This is all of the one that counts:
@@ -116,16 +114,19 @@ nobody learns that from a message that does not arrive.
 It need not happen at once:
 
 ```mermaid
-flowchart LR
+flowchart TB
     subgraph before
+        direction LR
         n1["Node"] --> o1["the older driver"]
     end
     subgraph between["on the way"]
+        direction LR
         n2["Node"] --> m2["Mux"]
         m2 -- "what has moved" --> w2["the newer driver"]
         m2 -- "the rest" --> o2["the older driver"]
     end
     subgraph after
+        direction LR
         n3["Node"] --> w3["the newer driver"]
     end
     before ~~~ between ~~~ after

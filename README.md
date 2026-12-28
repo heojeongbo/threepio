@@ -32,7 +32,7 @@ flowchart LR
     end
     uses --> node["Node"] --> boundary{{"driver.Driver"}}
     boundary --> memory["memory<br/>for tests"]
-    boundary --> yours["a driver of yours"] --> transport[("a transport")]
+    boundary --> yours["a driver of yours"] --> transport(["a transport"])
     boundary --> mux["Mux<br/>several drivers as one"]
 ```
 
