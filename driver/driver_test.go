@@ -3,12 +3,30 @@ package driver_test
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io/fs"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 
 	"github.com/heojeongbo/threepio/driver"
 )
+
+func TestNotSent(t *testing.T) {
+	x := require.New(t)
+	// Why a message cannot be encoded: what it needs has been asked for, and refused.
+	why := &fs.PathError{Op: "read", Path: "the door", Err: errors.Join(driver.ErrRefused, fs.ErrPermission)}
+	err := fmt.Errorf("send it: %w", driver.NotSent(why))
+
+	x.EqualError(err, "send it: not sent: read the door: refused\npermission denied")
+	x.ErrorIs(err, driver.ErrNotSent)
+	x.NotErrorIs(err, driver.ErrRefused, "that is not what became of this one")
+	x.ErrorIs(err, fs.ErrPermission)
+	x.NotErrorIs(err, fs.ErrExist)
+	var path *fs.PathError
+	x.ErrorAs(err, &path)
+	x.Equal(why, path)
+}
 
 func TestMatch(t *testing.T) {
 	for _, c := range []struct {
@@ -91,7 +109,7 @@ func (bus) DeclareSubscriber(driver.Endpoint, driver.Reading) (driver.Receive, e
 }
 
 func (bus) DeclareCaller(driver.Endpoint) (driver.Call, error) {
-	return func(context.Context, any, any) error { return nil }, nil
+	return func(context.Context, any) (driver.Message, error) { return nil, nil }, nil
 }
 
 func (bus) DeclareServer(driver.Endpoint, driver.Handler) error { return nil }

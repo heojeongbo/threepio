@@ -23,6 +23,10 @@
 //     goroutines may use the endpoints at once.
 //   - Close is called once, whether or not Open was called or succeeded, and
 //     not while Open runs.
+//   - Whether ctx has ended is looked at before Open is called, and again after it. So
+//     Open only has to when it waits for something.
+//   - Every message, request and answer is decoded by the package. What a program's own
+//     decoder says is never taken for what became of the message.
 //   - When Close is called, every [Send] and [Call] has returned, every
 //     subscription has been stopped, and every request has been answered. Nothing
 //     of that starts afterwards. A request that still comes in is refused.
@@ -33,6 +37,16 @@
 //     [errors.ErrUnsupported]. An endpoint that is accepted and then quietly
 //     treated as something less is the failure this package exists to prevent.
 //   - Report [ErrNotSent] only when it is certain. See there.
+//   - Ask ctx once more right before a message, a request or an answer is handed over.
+//     Encoding it, and waiting for a turn, take their time, and what was given up by then
+//     is not to leave: that is certain to be ErrNotSent.
+//   - Have a [Send] and a [Call] end with their ctx, whatever they wait for. A network can
+//     take nothing any more although nobody is told that the connection is lost, and few
+//     client libraries end a write because of a ctx.
+//   - Hold no lock while a message is delivered that they wait for whatever ctx says. A
+//     [Sink] decodes, which can run code of the program. That is not supposed to use the
+//     transport, see [Codec]. If it does, it need not get anywhere, but nothing may stand
+//     still for good.
 //   - Never have a program handle a request twice: neither send it again, nor let a
 //     broker deliver it again. The other side may have acted on the first. That
 //     several programs serve a procedure is another matter, see [Server].
@@ -127,7 +141,8 @@ type Publisher interface {
 //
 // It may be called from several goroutines at once, and messages sent by one of
 // them go out in that order. It keeps no reference to v after returning. It
-// gives up when ctx ends.
+// gives up when ctx ends, and what has not left by then does not any more, nor is it
+// kept for later.
 type Send func(ctx context.Context, v any) error
 
 // Subscriber is a [Driver] that can receive the messages of a topic.
@@ -148,8 +163,8 @@ type Subscriber interface {
 type Receive func(s Sink) (stop func() error, err error)
 
 // Sink takes what a subscription receives. It is called by one goroutine at a
-// time, and returns quickly: what it does with a message never waits for the
-// program reading it.
+// time, and returns quickly: it decodes a message, and never waits for the program
+// reading it.
 type Sink interface {
 	// Deliver takes one message. m is valid only until Deliver returns, so a
 	// driver may reuse whatever m reads from.
@@ -165,7 +180,7 @@ type Sink interface {
 	Recover()
 }
 
-// Message is a message as it came off the transport.
+// Message is a message, a request or an answer as it came off the transport.
 type Message interface {
 	// Name is the topic or procedure it arrived on, which for a pattern is the
 	// name that matched.
@@ -182,21 +197,24 @@ type Caller interface {
 	DeclareCaller(ep Endpoint) (Call, error)
 }
 
-// Call sends req, waits for the answer to it and reads that into res. Both are
-// pointers.
+// Call sends req, a pointer to a request, waits for the answer to it and returns that,
+// for the caller to decode. The answer is the caller's: other than what a [Sink] is
+// given, it stays as it is. What it is called by its Name makes no difference.
 //
 // It may be called from several goroutines at once. Each gets the answer to its
-// own request, and none waits for that of another. When ctx ends first it
-// returns at once, with an error that wraps ctx.Err(); an answer that arrives
-// after that is dropped. It does not wrap [context.Cause], which is the program's
-// own, and can be what became of another request. It keeps no reference to req or
-// res after returning.
+// own request, and none waits for that of another. It keeps no reference to req after
+// returning.
+//
+// When ctx ends first it returns at once, with an error that wraps ctx.Err(); an answer
+// that arrives after that is dropped. It does not wrap [context.Cause], which is the
+// program's own, and can be what became of another request. A request that has not left
+// by then does not any more.
 //
 // An error says what is known about the request. One that wraps [ErrNotSent]
 // says that nobody got it and nobody will, one that wraps [ErrRefused] that the
 // other side answered with an error, and any other that nobody knows whether the
 // other side acted on it.
-type Call func(ctx context.Context, req, res any) error
+type Call func(ctx context.Context, req any) (Message, error)
 
 // Server is a [Driver] that can answer the requests sent to a procedure.
 type Server interface {
@@ -232,8 +250,8 @@ type Handler interface {
 // if there is none.
 //
 // Like [Send] it returns once the transport has taken it, and gives up when ctx
-// ends. What it returns is why the answer did not get out, which is for the
-// program that answered to know.
+// ends: an answer that has not left by then does not any more. What it returns is why
+// it did not get out, which is for the program that answered to know.
 //
 // err reaches the caller as [ErrRefused] on a transport that can say so. On one
 // that cannot, nothing is sent, and the caller waits until it gives up. The same goes

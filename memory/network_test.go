@@ -22,16 +22,30 @@ var (
 
 type door struct{ Open bool }
 
-// slow is a codec during which something else happens.
+// slow is a codec during which something else happens. Each of the two may be nil.
 type slow struct {
 	driver.Codec
-	meanwhile func()
+	encoding, decoding func(v any)
 }
 
 func (c slow) Marshal(v any) ([]byte, error) {
-	c.meanwhile()
+	if c.encoding != nil {
+		c.encoding(v)
+	}
 	return c.Codec.Marshal(v)
 }
+
+func (c slow) Unmarshal(data []byte, v any) error {
+	if c.decoding != nil {
+		c.decoding(v)
+	}
+	return c.Codec.Unmarshal(data, v)
+}
+
+// refused is a message that cannot be encoded, because of what became of another request.
+type refused struct{}
+
+func (refused) MarshalJSON() ([]byte, error) { return nil, driver.ErrRefused }
 
 func double(_ context.Context, req *request) (*response, error) {
 	return &response{Percent: req.Percent * 2}, nil
@@ -123,10 +137,26 @@ func TestNetwork_Send(t *testing.T) {
 		x.ErrorIs(err, threepio.ErrNotSent)
 		x.ErrorContains(err, "encode the request")
 	})
+	t.Run("nor was one that says of another request that it was refused", func(t *testing.T) {
+		x := require.New(t)
+		d := memory.NewNetwork(driver.JSON).Driver() // on its own: a node knows better than to believe it
+		defer d.Close()
+		send, err := driver.DeclarePublisher(d, driver.Endpoint{Name: "x"})
+		x.NoError(err)
+		call, err := driver.DeclareCaller(d, driver.Endpoint{Name: "x"})
+		x.NoError(err)
+		x.NoError(d.Open(t.Context()))
+
+		_, err = call(t.Context(), &refused{})
+		for _, err := range []error{send(t.Context(), &refused{}), err} {
+			x.ErrorIs(err, driver.ErrNotSent)
+			x.NotErrorIs(err, driver.ErrRefused)
+		}
+	})
 	t.Run("what is given up while it is encoded reaches nobody", func(t *testing.T) {
 		x := require.New(t)
 		var giveUp context.CancelFunc
-		net := memory.NewNetwork(slow{driver.JSON, func() { giveUp() }})
+		net := memory.NewNetwork(slow{Codec: driver.JSON, encoding: func(any) { giveUp() }})
 		a, b := threepio.New(net.Driver()), threepio.New(net.Driver())
 		defer a.Close()
 		defer b.Close()
@@ -158,6 +188,33 @@ func TestNetwork_Send(t *testing.T) {
 		x.NoError(b.Close()) // which waits for a handler
 		x.Zero(handled)
 	})
+	t.Run("nor does an answer that is", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			x := require.New(t)
+			encoding := make(chan struct{})
+			net := memory.NewNetwork(slow{Codec: driver.JSON, encoding: func(v any) {
+				if _, ok := v.(*response); ok {
+					close(encoding)
+					time.Sleep(time.Minute) // which a node that closes does not wait for
+				}
+			}})
+			a, b := threepio.New(net.Driver()), threepio.New(net.Driver())
+			defer a.Close()
+			c := threepio.NewClient(a, SetValve, time.Hour)
+			threepio.Handle(b, SetValve, double)
+			x.NoError(a.Open(t.Context()))
+			x.NoError(b.Open(t.Context()))
+			go func() {
+				<-encoding
+				_ = b.Close()
+			}()
+
+			began := time.Now()
+			_, err := c.Call(t.Context(), &request{Percent: 1})
+			x.ErrorIs(err, threepio.ErrNoAnswer)
+			x.Equal(time.Hour, time.Since(began), "nobody tells the caller")
+		})
+	})
 	t.Run("a response that cannot be encoded is a refusal", func(t *testing.T) {
 		x := require.New(t)
 		net := memory.NewNetwork(driver.JSON)
@@ -172,6 +229,72 @@ func TestNetwork_Send(t *testing.T) {
 
 		_, err := c.Call(t.Context(), &request{})
 		x.ErrorIs(err, threepio.ErrRefused)
+	})
+}
+
+// A program's own decoder runs then. It is no place to use the network, but nothing
+// stands still for good because one does, or because it takes its time.
+func TestNetwork_WhileAMessageIsDelivered(t *testing.T) {
+	t.Run("a call is answered, even to its decoder", func(t *testing.T) {
+		x := require.New(t)
+		var c *threepio.Client[request, response]
+		var err error
+		net := memory.NewNetwork(slow{Codec: driver.JSON, decoding: func(v any) {
+			if _, ok := v.(*reading); ok {
+				_, err = c.Call(t.Context(), &request{Percent: 1})
+			}
+		}})
+		a, b := threepio.New(net.Driver()), threepio.New(net.Driver())
+		defer a.Close()
+		defer b.Close()
+		p := threepio.NewPublisher(a, Temperature)
+		threepio.Handle(a, SetValve, double)
+		s := threepio.NewState(b, Temperature, time.Minute)
+		c = threepio.NewClient(b, SetValve, time.Minute)
+		x.NoError(a.Open(t.Context()))
+		x.NoError(b.Open(t.Context()))
+
+		x.NoError(p.Send(t.Context(), &reading{Celsius: 20}))
+		x.NoError(err)
+		v, _ := s.Get()
+		x.Equal(&reading{Celsius: 20}, v)
+	})
+	t.Run("whoever has to wait for it can give up", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			x := require.New(t)
+			net := memory.NewNetwork(slow{Codec: driver.JSON, decoding: func(v any) {
+				if _, ok := v.(*reading); ok {
+					time.Sleep(time.Hour)
+				}
+			}})
+			a, b, later := threepio.New(net.Driver()), threepio.New(net.Driver()), threepio.New(net.Driver())
+			defer a.Close()
+			defer b.Close()
+			p := threepio.NewPublisher(a, Temperature)
+			s := threepio.NewState(b, Temperature, threepio.NeverStale)
+			x.NoError(a.Open(t.Context()))
+			x.NoError(b.Open(t.Context()))
+			delivered := make(chan error, 1)
+			go func() { delivered <- p.Send(t.Context(), &reading{Celsius: 20}) }()
+			synctest.Wait()
+
+			began := time.Now()
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			err := p.Send(ctx, &reading{Celsius: 21})
+			x.ErrorIs(err, threepio.ErrNotSent)
+			x.ErrorIs(err, context.DeadlineExceeded)
+			x.Equal(time.Second, time.Since(began))
+
+			ctx, cancel = context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			x.ErrorIs(later.Open(ctx), context.DeadlineExceeded)
+			x.Equal(2*time.Second, time.Since(began))
+
+			x.NoError(<-delivered)
+			v, _ := s.Get()
+			x.Equal(&reading{Celsius: 20}, v)
+		})
 	})
 }
 

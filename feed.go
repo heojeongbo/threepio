@@ -27,11 +27,9 @@ type feed[T any] struct {
 	gate sync.Mutex
 	stop func() error // nil while nothing is received
 
-	// garbled has the topics that a pattern has found and whose last message could not
-	// be decoded, by name. For the hooks each is an endpoint of its own, since one says
-	// nothing about the others. It is nil unless the name is a pattern, and only
-	// Deliver uses it.
-	garbled map[string]*endpoint
+	// garbled is nil unless the name is a pattern and the hooks are listened to. A
+	// delivery uses it, and what is done while there can be none.
+	garbled garbled
 
 	// newest is written under mu and read without it, so that reading the state
 	// of something waits for nobody.
@@ -53,9 +51,6 @@ func newFeed[T any](n *Node, t Topic[T], always bool, opts []Option) *feed[T] {
 		subs:     map[*Subscription[T]]struct{}{},
 	}
 	f.pacer = newPacer(f.reading.Every, &f.mu, f.hand)
-	if driver.IsPattern(t.Name) {
-		f.garbled = map[string]*endpoint{}
-	}
 	return f
 }
 
@@ -87,6 +82,7 @@ func (f *feed[T]) close() error {
 	f.gate.Lock()
 	defer f.gate.Unlock()
 	err := f.halt()
+	f.garbled = nil
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -100,6 +96,9 @@ func (f *feed[T]) close() error {
 func (f *feed[T]) start() error {
 	if f.stop != nil {
 		return nil
+	}
+	if f.garbled == nil && driver.IsPattern(f.ep.Name) && f.n.Hooks.listen() {
+		f.garbled = garbled{}
 	}
 	stop, err := f.receive(sink[T]{f})
 	if err != nil {
@@ -250,15 +249,7 @@ func (s sink[T]) Deliver(m driver.Message) {
 func (f *feed[T]) decoded(topic string, err error) {
 	e := f.endpoint
 	if f.garbled != nil {
-		e = f.garbled[topic]
-		if err == nil {
-			delete(f.garbled, topic)
-		} else if e == nil {
-			ep := f.ep
-			ep.Name = topic
-			e = newEndpoint(f.n, f.op, ep, nil)
-			f.garbled[topic] = e
-		}
+		e = f.garbled.decoded(f.endpoint, topic, err)
 	}
 	switch {
 	case err != nil:
@@ -266,6 +257,27 @@ func (f *feed[T]) decoded(topic string, err error) {
 	case e != nil:
 		e.works(&e.wrong, e.wrong.Load())
 	}
+}
+
+// garbled has the topics that a pattern has found and whose last message could not be
+// decoded, by name. For the hooks each is an endpoint of its own, since one says nothing
+// about the others.
+type garbled map[string]*endpoint
+
+// decoded returns which of them fails or works again, now that decoding a message on
+// topic has come to err. It is nil if there is nothing to say.
+func (g garbled) decoded(pattern *endpoint, topic string, err error) *endpoint {
+	e := g[topic]
+	switch {
+	case err == nil:
+		delete(g, topic)
+	case e == nil:
+		ep := pattern.ep
+		ep.Name = topic
+		e = newEndpoint(pattern.n, pattern.op, ep, nil)
+		g[topic] = e
+	}
+	return e
 }
 
 // Fail implements [driver.Sink].

@@ -201,6 +201,46 @@ func ExampleNode_Close() {
 	// Output: a handler does not end
 }
 
+// What it takes to make sense of a message is asked for where it is read, and not while
+// it is decoded. That happens where messages arrive, and on many transports nothing else
+// does until it is done, such as the answer.
+func ExampleStream() {
+	ctx := context.Background()
+	net := memory.NewNetwork(driver.JSON)
+	other := newHouse(net.Driver())
+	defer other.Close()
+	offsetOf := threepio.Procedure[string, float64]{Name: "greenhouse/offset"} // of a sensor
+	threepio.Handle(other.Node, offsetOf, func(context.Context, *string) (*float64, error) {
+		celsius := -0.5
+		return &celsius, nil
+	})
+
+	n := threepio.New(net.Driver())
+	defer n.Close()
+	readings := threepio.NewStream(n, greenhouse.Temperature)
+	offset := threepio.NewClient(n, offsetOf, time.Second)
+	if err := errors.Join(other.Open(ctx), n.Open(ctx)); err != nil {
+		fmt.Println(err)
+		return
+	}
+	sub, err := readings.Subscribe(10)
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	defer sub.Close()
+	_ = other.temperature.Send(ctx, &greenhouse.Reading{Celsius: 21})
+
+	m := <-sub.C
+	by, err := offset.Call(ctx, &m.Name)
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	fmt.Println(m.Value.Celsius + *by)
+	// Output: 20.5
+}
+
 // Reading back what was just changed: the message that is there is the one from
 // before.
 func ExampleState_Wait() {

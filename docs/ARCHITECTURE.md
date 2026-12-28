@@ -109,7 +109,7 @@ stateDiagram-v2
     declaring --> opening : Open
     opening --> open : all it needs can be used
     open --> closed : Close
-    opening --> closed : something cannot, or Close
+    opening --> closed : something cannot, its context ends, or Close
     declaring --> closed : Close
     closed --> [*]
 ```
@@ -132,6 +132,11 @@ flowchart TB
 Then the driver connects, and every `State` starts to receive. If one of those cannot,
 that is in the error of `Open` too. A `Stream` starts when somebody subscribes, so that
 is where it can fail.
+
+If the context of `Open` ends on the way, the node does not open, and what has begun is
+ended again. The node asks before each of these steps and after the last one, so a driver
+has to look at the context only while it waits for something. The hooks are told after
+that. A node that has come so far is open, whatever becomes of the context then.
 
 ### A message
 
@@ -164,7 +169,7 @@ A request ends in an answer, or in an error that says what is known about it:
 
 ```mermaid
 sequenceDiagram
-    participant P as the program
+    participant P as Client,<br/>in the program
     participant A as its driver
     participant B as the driver of<br/>the other side
     participant H as its handler
@@ -177,7 +182,8 @@ sequenceDiagram
         alt it is answered
             H->>B: answer(ctx, res, nil)
             B->>A: the response
-            A-->>P: the response
+            A-->>P: the response, as it came
+            P->>P: decode it
         else the handler returns an error
             H->>B: answer(ctx, nil, err)
             B->>A: that it was refused, if the transport can say so
@@ -188,10 +194,15 @@ sequenceDiagram
     end
 ```
 
-`ErrNoAnswer` comes with the reason why the caller stopped waiting. That can be the
-error of another request, for which a program ends this one. It is in the text, and
-`errors.As` finds it, but `errors.Is` finds no other outcome than `ErrNoAnswer`: that
-the other one was not sent is not true of this one.
+Whatever arrives is decoded by the package: a message, a request and an answer. A driver
+hands it over as it came. So what a program's own decoder makes of an answer never comes
+out of the driver, where it would pass for what became of the request.
+
+Errors from elsewhere can still be part of one of these. `ErrNoAnswer` comes with the
+reason why the caller stopped waiting, which can be the error of another request for which
+a program ends this one. They are in the text, and `errors.As` finds them, but
+[`errors.Is`](../errors.go) finds one outcome at most: that the other one was not sent is
+not true of this one.
 
 ### A lost connection
 
@@ -237,6 +248,11 @@ sequenceDiagram
     N-->>P: what went wrong on the way, if anything did
 ```
 
+If the node is still opening, that is given up and waited for before anything else, with
+what it has to tell the hooks. The same goes for an endpoint that was declared too late,
+which the hooks are being told of. So none of them is called once `Close` has returned,
+and a program can put away what they write to.
+
 A handler that takes no notice of its context holds this up for as long as it likes.
 `Close` has no limit of its own, because there is nothing safe to do once it has
 passed: the handler is still there, and so is what it uses. A program that is about to
@@ -267,7 +283,6 @@ What several of them use at once is guarded by these:
 
 | Lock | Guards | Held while |
 |---|---|---|
-| `Node.opening` | that `Close` does not overtake `Open` | `Open` runs |
 | `feed.gate` | whether the topic is being received | the driver starts or stops receiving |
 | `Node.mu` | how far the node is, and what was declared | an endpoint is declared, or a use is counted |
 | `feed.mu` | the messages, who reads them, and which wait for `Every` | a message is handed out |
@@ -279,11 +294,15 @@ the last two, and nobody holds either while asking the driver for anything.
 
 A driver that holds a lock of its own while it calls `Deliver`, `Fail` or `Recover`
 comes in between: after `feed.gate`, before `feed.mu`. A hook is then called with that
-lock held, which is why it must not use a node on the same transport.
+lock held, and so is a decoder of the program's own, which is why neither may use a node
+on the same transport. A driver has to see to it that one which sends or calls all the same
+gets stuck for no longer than its context lets it. One that starts or stops a subscription
+is stuck for good.
 
-`Node.busy` counts sends, calls, waits, and handlers until they have answered. It
-only grows under `Node.mu` while the node is open, so once that is over it can only
-shrink, and `Close` can wait for it.
+Two counters are there for `Close` to wait for: `Node.opening` has the `Open` in
+progress, and what is declared too late until the hook has been told, and `Node.busy`
+sends, calls, waits, and handlers until they have answered. Both only grow under `Node.mu`
+and before the node is closed, so from then on they can only shrink.
 
 What is declared is complete before `Node.mu` is taken to declare it, so an `Open` on
 another goroutine finds nothing half made. And `State.Get` takes no lock at all: the
@@ -297,7 +316,8 @@ newest message is behind an atomic pointer.
 | a retained topic | the last message under each name, one unless it is a pattern | `Close`, or for a `Stream` until nobody reads it |
 | a `Subscription` | as many messages as it was given room for | its reader takes them |
 | `Every` | for each topic with a message in the last period, when the next is due and one message at most | the period is over, or nobody reads it |
-| an endpoint that fails, or a topic of a pattern whose last message could not be decoded | the error | it works again |
+| an endpoint that fails | the error | it works again |
+| a pattern, if a hook wants to hear of it | the name and the error of each topic whose last message could not be decoded | that works again, or `Close` |
 | `memory.Network` | the last message of each retained topic, as a broker does | nobody has the network any more |
 
 None of that grows with how many messages there have been. With how many names there are
@@ -313,17 +333,20 @@ Each has a test here, or a check in `drivertest` that every driver runs:
 | What holds | is up to | and checked by |
 |---|---|---|
 | what cannot be used is in the error of `Open` | the driver, which refuses it, and `Node`, which collects | [`TestNode_Open`](../node_test.go), [a retained topic is refused](../drivertest/drivertest.go), [a pattern is refused](../drivertest/drivertest.go) |
+| an `Open` that is given up begins nothing more, and leaves nothing open | `Node`, which looks at the context before every step and after the last, `Mux` before every driver, and a driver while it waits | [`TestNode_Open`](../node_test.go), [`TestMux`](../mux_test.go) |
 | messages come in order, and one at a time | the driver | [messages arrive in the order they were sent](../drivertest/drivertest.go), [a sink is called by one goroutine at a time](../drivertest/drivertest.go) |
 | no reader holds up another, or the transport | `Subscription` | [`TestStream_Subscribe`](../stream_test.go) |
 | no slow handler holds up anything | the driver | [a slow handler holds up nothing else](../drivertest/drivertest.go) |
 | `Get` returns nothing that is too old | `State` | [`TestState_Get`](../state_test.go) |
 | a reader gets no more than `Every` | `pacer` | [`TestEvery`](../stream_test.go), [`TestPacer`](../pace_test.go) |
-| `ErrNotSent` is certain | the driver, and `Client`, which keeps the reasons of a caller apart from it | [a call that is given up returns, and does not say it was not sent](../drivertest/drivertest.go), [`TestClient_Call`](../client_test.go) |
+| `ErrNotSent` is certain | the driver, and `Client` and `Publisher`, which keep apart from it what else is in the error | [a call that is given up returns, and does not say it was not sent](../drivertest/drivertest.go), [`TestClient_Call`](../client_test.go), [`TestPublisher_Send`](../publisher_test.go) |
+| what is given up before it leaves reaches nobody | the driver, which asks right before it hands anything over | [a message that is given up before it leaves does not arrive](../drivertest/drivertest.go), [a request that is given up before it leaves is not handled](../drivertest/drivertest.go), [an answer that is given up before it leaves does not arrive](../drivertest/drivertest.go) |
+| what a decoder sends or calls, which it should not, holds up nothing for good | the driver | [what is sent or called while a message is delivered ends with its context](../drivertest/drivertest.go) |
 | no request is handled twice, or late | the driver. The package never sends one again | [a request is handled once at most, and never late](../drivertest/drivertest.go), [a request nobody takes is not kept for later](../drivertest/drivertest.go) |
 | a subscription outlives a connection | the driver | [a lost connection ends no subscription and delays no message](../drivertest/drivertest.go) |
 | so does the last message of a retained topic | the driver | [a retained topic keeps its last message through a lost connection](../drivertest/drivertest.go) |
 | a program hears that something fails, and that it is over, once each | the driver, which says so, and `endpoint`, which passes it on | [a driver that says that the connection is lost also says when it is back](../drivertest/drivertest.go), [`TestHooks`](../stream_test.go), [`TestHandle_Hooks`](../server_test.go) |
-| nothing is lost by `Close`, and nothing runs after it | the driver, and `Node`, which waits | [what Send has taken arrives although the driver closes](../drivertest/drivertest.go), [what was answered arrives although the driver closes](../drivertest/drivertest.go), [`TestNode_Close`](../node_test.go) |
+| nothing is lost by `Close`, and nothing runs after it, hooks included | the driver, and `Node`, which waits | [what Send has taken arrives although the driver closes](../drivertest/drivertest.go), [what was answered arrives although the driver closes](../drivertest/drivertest.go), [`TestNode_Close`](../node_test.go) |
 
 The checks are tested as well: for each there is a driver that is broken on purpose,
 which it has to find ([`TestSuite_FailsAFaultyDriver`](../drivertest/drivertest_test.go),

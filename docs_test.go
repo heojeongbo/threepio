@@ -50,7 +50,7 @@ func TestDocs(t *testing.T) {
 		}
 		return names
 	}
-	for _, doc := range append(docs, "README.md") {
+	for _, doc := range append(docs, "README.md", "examples/brokers/README.md") {
 		t.Run(doc, func(t *testing.T) {
 			text := read(t, doc)
 			for _, b := range block.FindAllStringSubmatch(text, -1) {

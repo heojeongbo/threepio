@@ -1,5 +1,61 @@
 # Changelog
 
+## v0.3.0 — 2026-12-28
+
+A program needs no change. A driver that can call does not compile until it has one:
+
+- `driver.Call` returns the answer as a `Message` and leaves it to the package to decode.
+  Where it ended in `return codec.Unmarshal(data, res)`, it now ends in
+  `return driver.Encoded{Topic: ep.Name, Data: data, Codec: codec}, nil`. The answer is
+  the caller's by then, so what it refers to must not be used for another one.
+
+Fixed:
+
+- A call whose answer could not be decoded matched `ErrNotSent` if that was what the
+  program's own decoder failed with, although the request had been acted on. So did one
+  that was refused, if the driver passed on such an error of the handler. Whoever asked
+  again because of that could have it done twice. The error of a call now says one thing
+  of its request at most, whatever else is in it.
+- `Hooks.Unavailable` could be called after `Close` had returned, by an `Open` that was
+  still at it.
+- `Open` could succeed although its context had ended on the way, or before, if the driver
+  did not look at it. The node was open then, and received.
+- `examples/udp` could send a message whose context had ended while it was encoded, or
+  while it waited for its turn.
+- A pattern remembered each topic it could not decode although no hook wanted to hear of
+  it, and after `Close`.
+- A program whose own decoder made a call on the network in `memory` stood still for good,
+  and everybody else on that network with it.
+- `memory` and `examples/udp` could say of a message or a request that could not be encoded
+  that it was refused, if that was what the program's own encoder failed with.
+- `memory` handed over an answer although the node that closed had given it up.
+- `Mux` went on to open the next driver after its context had ended.
+- `Close` did not wait for a hook that was being told of an endpoint declared after `Open`.
+- One more check of `drivertest` could fail on a busy machine with nothing wrong.
+
+New:
+
+- `driver.NotSent` returns an `ErrNotSent` with the reason for it, and keeps out of it what
+  the reason says of another request. Use it instead of `fmt.Errorf("%w: %w", …)`.
+- [`examples/brokers`](examples/brokers), a module of its own, has a driver for MQTT 5 and
+  one for NATS, and checks them on real brokers.
+
+Different:
+
+- `drivertest` gives up messages, requests and answers before they leave. The first two
+  have to be `ErrNotSent`, and none may arrive then or be kept. It decodes the answers to
+  several calls only once it has all of them, so a driver that reads them into one buffer
+  fails. It sends and calls from within a sink, which has to end with its context. And it
+  reads a topic by a pattern and by its name in one program, which may hear nothing twice.
+- `Open` looks at its context before it opens the transport and after that, so a driver
+  has to do so only while it waits for something.
+
+In the documents: what may be in an error besides what it says of the request, when the
+hooks are over, until when the context of `Open` matters, that a decoder must not use the
+transport and where to do that instead, that `Recovered` does not mean that a message has
+arrived, that a `Stream` can fail as late as `Subscribe`, and what a layer has to implement
+that forbids something.
+
 ## v0.2.0 — 2026-12-28
 
 Two names have changed, so a program does not compile until it uses the new ones:

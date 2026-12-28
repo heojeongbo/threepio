@@ -14,6 +14,10 @@
 // [Network.Interrupt]. Two things are settled that a real transport leaves open, so
 // that a test needs no sleeping: a message has reached every subscriber when Send
 // returns, and a call to a procedure nobody serves fails at once.
+//
+// One mistake does not show here. A decoder that makes a call has it answered, while on
+// a transport that receives everything on one goroutine it waits in vain. See
+// [driver.Codec].
 package memory
 
 import (
@@ -37,17 +41,24 @@ import (
 type Network struct {
 	codec driver.Codec
 
-	// mu is held while a message is delivered. That is what makes every
-	// subscriber see the same order, the last one of which is what a retained
-	// topic keeps, and what makes stopping a subscription wait for a delivery in
-	// progress.
+	// turn is taken to deliver a message, and to tell programs of the connection. One at
+	// a time is what makes every subscriber see the same order, the last one of which is
+	// what a retained topic keeps, and what makes stopping a subscription wait for a
+	// delivery in progress. Whoever waits for it can give up. It guards kept and subs.
+	turn chan struct{}
+	kept map[string][]byte
+	subs map[*subscription]struct{}
+
+	// mu guards the rest. It is never held while a program's own code runs, such as its
+	// decoder, so a call waits for none of that. It is taken after turn, not before it.
 	mu         sync.Mutex
-	cuts       int // interruptions that are not mended yet
 	topics     map[string]driver.Endpoint
 	procedures map[string]driver.Endpoint
-	kept       map[string][]byte
-	subs       map[*subscription]struct{}
 	servers    map[string]*server
+
+	// These change in a turn and under mu, so either is enough to read them.
+	cuts int            // interruptions that are not mended yet
+	open map[*conn]bool // the programs that are
 }
 
 // NewNetwork returns a network whose messages travel as codec encodes them. They
@@ -56,22 +67,40 @@ type Network struct {
 func NewNetwork(codec driver.Codec) *Network {
 	return &Network{
 		codec:      codec,
-		topics:     map[string]driver.Endpoint{},
-		procedures: map[string]driver.Endpoint{},
+		turn:       make(chan struct{}, 1),
 		kept:       map[string][]byte{},
 		subs:       map[*subscription]struct{}{},
+		topics:     map[string]driver.Endpoint{},
+		procedures: map[string]driver.Endpoint{},
 		servers:    map[string]*server{},
+		open:       map[*conn]bool{},
 	}
 }
 
 // Driver returns a driver that connects one more program to the network.
 func (n *Network) Driver() driver.Driver { return &conn{net: n} }
 
+// inTurn has f run when its turn comes, unless ctx has ended by then.
+func (n *Network) inTurn(ctx context.Context, f func()) error {
+	select {
+	case n.turn <- struct{}{}:
+		defer func() { <-n.turn }()
+	case <-ctx.Done():
+	}
+	if err := ctx.Err(); err != nil { // even if it was its turn as well
+		return err
+	}
+	f()
+	return nil
+}
+
 var (
 	// errLost is what whoever receives or serves is told while the network is
 	// interrupted, and errCut whoever sends, calls or answers.
 	errLost = errors.New("there is no connection")
-	errCut  = fmt.Errorf("%w: %w", driver.ErrNotSent, errLost)
+	errCut  = driver.NotSent(errLost)
+
+	errNobody = driver.NotSent(errors.New("nobody serves it"))
 )
 
 // Interrupt has every program on the network lose its connection, as restarting a
@@ -89,36 +118,40 @@ var (
 // return.
 //
 // If one interruption begins before another is mended, the connection is back when
-// both are. Calling mend again does nothing.
+// both are. Calling mend again does nothing. Both wait for a message that is being
+// delivered, so neither is for a hook or a decoder to call.
 func (n *Network) Interrupt() (mend func()) {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	n.cuts++
-	for s := range n.subs {
-		s.sink.Fail(errLost)
-	}
-	for _, s := range n.servers {
-		if s.conn.open {
-			s.h.Fail(errLost)
+	_ = n.inTurn(context.Background(), func() {
+		n.mu.Lock()
+		n.cuts++
+		n.mu.Unlock()
+		for s := range n.subs {
+			s.sink.Fail(errLost)
 		}
-	}
+		for c := range n.open {
+			c.lost()
+		}
+	})
 	return sync.OnceFunc(n.mend)
 }
 
 func (n *Network) mend() {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	if n.cuts--; n.cuts > 0 {
-		return
-	}
-	for s := range n.subs {
-		n.connect(s)
-	}
-	for _, s := range n.servers {
-		if s.conn.open {
-			s.h.Recover()
+	_ = n.inTurn(context.Background(), func() {
+		n.mu.Lock()
+		n.cuts--
+		n.mu.Unlock()
+		if n.cuts > 0 {
+			return
 		}
-	}
+		for s := range n.subs {
+			n.connect(s)
+		}
+		for c := range n.open {
+			for _, h := range c.handlers {
+				h.Recover()
+			}
+		}
+	})
 }
 
 type subscription struct {
@@ -126,8 +159,8 @@ type subscription struct {
 	sink driver.Sink
 }
 
-// connect has s receive from now on, beginning with what a retained topic has kept.
-// mu is held.
+// connect has s receive from now on, beginning with what a retained topic has kept. It
+// is its turn.
 func (n *Network) connect(s *subscription) {
 	s.sink.Recover()
 	if s.ep.Retained {
@@ -146,8 +179,8 @@ type server struct {
 type conn struct {
 	net *Network
 
-	open  bool           // guarded by net.mu
-	calls sync.WaitGroup // handlers in progress; grows only under net.mu, while open
+	handlers []driver.Handler // of what it serves, which is declared before it opens
+	calls    sync.WaitGroup   // requests being handled; grows only under net.mu, while it is open
 }
 
 var (
@@ -159,29 +192,41 @@ var (
 
 // Open implements [driver.Driver].
 func (c *conn) Open(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	c.net.mu.Lock()
-	defer c.net.mu.Unlock()
-	c.open = true
-	for _, s := range c.net.servers {
-		if s.conn == c && c.net.cuts > 0 {
-			s.h.Fail(errLost)
+	n := c.net
+	return n.inTurn(ctx, func() {
+		n.mu.Lock()
+		n.open[c] = true
+		n.mu.Unlock()
+		if n.cuts > 0 {
+			c.lost()
 		}
-	}
-	return nil
+	})
 }
 
 // Close implements [driver.Driver].
 func (c *conn) Close() error {
-	c.net.mu.Lock()
-	c.open = false
-	maps.DeleteFunc(c.net.servers, func(_ string, s *server) bool { return s.conn == c })
-	c.net.mu.Unlock()
+	n := c.net
+	n.mu.Lock()
+	maps.DeleteFunc(n.servers, func(_ string, s *server) bool { return s.conn == c })
+	opened := n.open[c]
+	n.mu.Unlock()
 
+	if opened { // or nobody tells it anything
+		_ = n.inTurn(context.Background(), func() {
+			n.mu.Lock()
+			defer n.mu.Unlock()
+			delete(n.open, c)
+		})
+	}
 	c.calls.Wait()
 	return nil
+}
+
+// lost tells whoever serves that there is no connection.
+func (c *conn) lost() {
+	for _, h := range c.handlers {
+		h.Fail(errLost)
+	}
 }
 
 // agree records ep as what its name stands for, or refuses it if the name
@@ -209,38 +254,31 @@ func (c *conn) DeclarePublisher(ep driver.Endpoint) (driver.Send, error) {
 	return func(ctx context.Context, v any) error {
 		data, err := n.codec.Marshal(v)
 		if err != nil {
-			return fmt.Errorf("%w: encode the message: %w", driver.ErrNotSent, err)
+			return driver.NotSent(fmt.Errorf("encode the message: %w", err))
 		}
-		n.mu.Lock()
-		defer n.mu.Unlock()
-		if err := inTime(ctx); err != nil {
-			return err
+		if late := n.inTurn(ctx, func() { err = n.send(ep, data) }); late != nil {
+			return driver.NotSent(late)
 		}
-		if ep.Retained {
-			n.kept[ep.Name] = data
-		} else if n.cuts > 0 {
-			return errCut
-		}
-		if n.cuts == 0 { // or mend delivers it
-			for s := range n.subs {
-				n.deliver(s, ep.Name, data)
-			}
-		}
-		return nil
+		return err
 	}, nil
 }
 
-// inTime says whether ctx still wants what it is asked for just before it is handed
-// over, which encoding it and waiting for mu can have delayed. What is not handed over
-// by then never is.
-func inTime(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
-		return fmt.Errorf("%w: %w", driver.ErrNotSent, err)
+// send delivers data to whoever reads ep. It is its turn.
+func (n *Network) send(ep driver.Endpoint, data []byte) error {
+	if ep.Retained {
+		n.kept[ep.Name] = data
+	} else if n.cuts > 0 {
+		return errCut
+	}
+	if n.cuts == 0 { // or mend delivers it
+		for s := range n.subs {
+			n.deliver(s, ep.Name, data)
+		}
 	}
 	return nil
 }
 
-// deliver hands a message to s if it is on a topic s reads. mu is held.
+// deliver hands a message to s if it is on a topic s reads. It is its turn.
 func (n *Network) deliver(s *subscription, topic string, data []byte) {
 	if driver.Match(s.ep.Name, topic) {
 		data = bytes.Clone(data)
@@ -260,21 +298,18 @@ func (c *conn) DeclareSubscriber(ep driver.Endpoint, _ driver.Reading) (driver.R
 	}
 	return func(sink driver.Sink) (func() error, error) {
 		s := &subscription{ep: ep, sink: sink}
-
-		n.mu.Lock()
-		defer n.mu.Unlock()
-		if n.cuts > 0 {
-			sink.Fail(errLost)
-		} else {
-			n.connect(s)
+		start := func() {
+			if n.cuts > 0 {
+				sink.Fail(errLost)
+			} else {
+				n.connect(s)
+			}
+			n.subs[s] = struct{}{}
 		}
-		n.subs[s] = struct{}{}
-		return func() error {
-			n.mu.Lock()
-			defer n.mu.Unlock()
-			delete(n.subs, s)
-			return nil
-		}, nil
+		stop := func() error {
+			return n.inTurn(context.Background(), func() { delete(n.subs, s) })
+		}
+		return stop, n.inTurn(context.Background(), start)
 	}, nil
 }
 
@@ -290,6 +325,7 @@ func (c *conn) DeclareServer(ep driver.Endpoint, h driver.Handler) error {
 		return errors.New("another program already serves it")
 	}
 	n.servers[ep.Name] = &server{conn: c, h: h}
+	c.handlers = append(c.handlers, h)
 	return nil
 }
 
@@ -301,23 +337,23 @@ func (c *conn) DeclareCaller(ep driver.Endpoint) (driver.Call, error) {
 	if err := agree(n.procedures, ep); err != nil {
 		return nil, err
 	}
-	return func(ctx context.Context, req, res any) error {
+	return func(ctx context.Context, req any) (driver.Message, error) {
 		data, err := n.codec.Marshal(req)
 		if err != nil {
-			return fmt.Errorf("%w: encode the request: %w", driver.ErrNotSent, err)
+			return nil, driver.NotSent(fmt.Errorf("encode the request: %w", err))
 		}
 		answer, err := n.request(ctx, ep.Name, data)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return nil, ctx.Err()
 		case a := <-answer:
 			if a.err != nil {
-				return a.err
+				return nil, a.err
 			}
-			return n.codec.Unmarshal(a.data, res)
+			return driver.Encoded{Topic: ep.Name, Data: a.data, Codec: n.codec}, nil
 		}
 	}, nil
 }
@@ -327,41 +363,50 @@ type answer struct {
 	err  error
 }
 
+// passes says why a request, or the answer to one, is not handed over, if it is not. What
+// has been given up by now, while it was encoded perhaps, never is. mu is held.
+func (n *Network) passes(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return driver.NotSent(err)
+	}
+	if n.cuts > 0 {
+		return errCut
+	}
+	return nil
+}
+
 // request has whoever serves the procedure answer data.
 func (n *Network) request(ctx context.Context, procedure string, data []byte) (<-chan answer, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if err := inTime(ctx); err != nil {
+	if err := n.passes(ctx); err != nil {
 		return nil, err
 	}
-	if n.cuts > 0 {
-		return nil, errCut
-	}
 	s := n.servers[procedure]
-	if s == nil || !s.conn.open {
-		return nil, fmt.Errorf("%w: nobody serves it", driver.ErrNotSent)
+	if s == nil || !n.open[s.conn] {
+		return nil, errNobody
 	}
 	c := make(chan answer, 1) // the caller may have given up by then
-	reply := func(a answer) error {
+	reply := func(ctx context.Context, a answer) error {
 		n.mu.Lock()
 		defer n.mu.Unlock()
-		if n.cuts > 0 {
-			return errCut
+		if err := n.passes(ctx); err != nil {
+			return err
 		}
 		c <- a
 		return nil
 	}
 	s.conn.calls.Go(func() {
 		req := driver.Encoded{Topic: procedure, Data: data, Codec: n.codec}
-		s.h.Handle(context.Background(), req, func(_ context.Context, res any, err error) error {
+		s.h.Handle(context.Background(), req, func(ctx context.Context, res any, err error) error {
 			if err != nil {
-				return reply(refusal(err))
+				return reply(ctx, refusal(err))
 			}
 			encoded, err := n.codec.Marshal(res)
 			if err != nil {
-				return errors.Join(fmt.Errorf("encode the response: %w", err), reply(refusal(err)))
+				return errors.Join(fmt.Errorf("encode the response: %w", err), reply(ctx, refusal(err)))
 			}
-			return reply(answer{data: encoded})
+			return reply(ctx, answer{data: encoded})
 		})
 		clear(data)
 	})

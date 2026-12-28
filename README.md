@@ -127,9 +127,10 @@ failed, so it is the first thing its error says:
 | `ErrNoAnswer` | it left, and nobody knows what became of it | may do it twice |
 | `ErrRefused` | the other side answered with an error, and may have done part of it | depends on what that error says |
 
-An error is never two of these. When a program gives up on one request because another
-has failed, the error of the other is in the text, and does not count as what became of
-this one.
+An error is never two of these. One that is about something else can be part of it:
+that of another request, for which a program gave up on this one, or what a decoder of
+its own came to. That is in the text, and does not count as what became of this
+request.
 
 No request is ever sent again behind the program's back. None is kept either,
 for when there is somebody to take it: a valve that opens an hour after somebody
@@ -151,9 +152,10 @@ n.Hooks = threepio.Hooks{
 It is said once that an endpoint has begun to fail, however often it does, and once
 that it works again. Of a pattern that is said for each topic by its own name, so one
 broken sender among many is named and does not drown out the rest. `Unavailable` names
-what is `Optional` and not there. That is enough for a log or a gauge. To see every
-message, put [a layer](docs/DRIVERS.md#a-layer-in-front-of-a-driver) in front of the
-driver.
+what is `Optional` and not there. Once `Close` has returned, none of them is called any
+more, unless the program goes on to declare something. That is enough for a log or a
+gauge. To see every message, put
+[a layer](docs/DRIVERS.md#a-layer-in-front-of-a-driver) in front of the driver.
 
 ## Whose a message is
 
@@ -173,12 +175,22 @@ corrected := *now // a slice, a map or a pointer in it would need a copy of its 
 corrected.Celsius -= 0.5
 ```
 
+It is decoded where it arrives, and on many transports nothing else arrives until that is
+done. So a decoder of your own, such as an `UnmarshalJSON`, does only that. What else it
+takes to make sense of a message is asked for where it is read:
+
+```go
+m := <-sub.C
+by, err := offset.Call(ctx, &m.Name)
+```
+
 ## Transports
 
 | Driver | |
 |---|---|
 | [`memory`](memory) | stays within the process: for tests, and for running without the other side |
 | [`examples/udp`](examples/udp) | topics in UDP datagrams, to learn from |
+| [`examples/brokers`](examples/brokers) | MQTT 5 and NATS, checked on a broker that is killed and started again |
 | `threepio.Mux` | several as one: each endpoint, and so each pattern, belongs to one of them, for a program that is part here and part there |
 
 A driver for the transport you have is yours to write, next to whatever knows
@@ -187,9 +199,7 @@ can do out of publish, subscribe, call and serve. A program that declares
 anything else is told so when it opens. [`docs/DRIVERS.md`](docs/DRIVERS.md)
 walks through one, and package [`drivertest`](drivertest) checks it: the order of
 messages, what happens around closing, whether a slow handler holds anybody up,
-what becomes of a lost connection, and a good many things more. Drivers for MQTT 5,
-NATS and ROS 2 have been written against it, outside of this repository, and pass:
-the first two with a broker that is killed and started again.
+what becomes of a lost connection, and a good many things more.
 
 ## Many at once
 
@@ -209,7 +219,8 @@ all := threepio.NewStream(n, greenhouse.Temperature.Under("house/{name}"))
 
 - **Found at startup.** An endpoint that cannot be used is in the error of
   `Open`, along with every other one, and not in the silence of a message that
-  never arrives.
+  never arrives. Only a `Stream` is received no sooner than somebody reads it, so
+  `Subscribe` can fail as well.
 - **No reader holds up another.** One that falls behind loses the oldest
   messages of its own queue, and can ask how many.
 - **Current, or not there.** `Get` never returns a message older than the program
@@ -217,7 +228,8 @@ all := threepio.NewStream(n, greenhouse.Temperature.Under("house/{name}"))
   it was by then only its sender can say: have it put the time in the message, and
   ask `Last`. A connection that is lost takes nothing back. What is there stays until
   it is too old, and with `NeverStale` for good, so listen to
-  [`Hooks`](#what-goes-wrong-by-itself) where that matters.
+  [`Hooks`](#what-goes-wrong-by-itself) where that matters. `Recovered` says that
+  messages arrive again, and not that one has.
 - **No more than asked for.** With `Every`, a reader gets the newest message that
   often, however many the transport delivers.
 - **A last message is not lost.** Whoever subscribes to a retained topic late

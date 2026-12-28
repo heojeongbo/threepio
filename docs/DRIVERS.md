@@ -102,7 +102,7 @@ func (d *udp) DeclarePublisher(ep driver.Endpoint) (driver.Send, error) {
 	return func(ctx context.Context, v any) error {
 		message, err := driver.JSON.Marshal(v)
 		if err != nil {
-			return fmt.Errorf("%w: encode the message: %w", driver.ErrNotSent, err)
+			return driver.NotSent(fmt.Errorf("encode the message: %w", err))
 		}
 		// It cannot fail: a string and valid JSON.
 		data, _ := json.Marshal(packet{Topic: ep.Name, Message: message})
@@ -111,9 +111,13 @@ func (d *udp) DeclarePublisher(ep driver.Endpoint) (driver.Send, error) {
 }
 ```
 
-`ErrNotSent` is a promise that nobody gets the message, now or later, which
-entitles the program to send again. One that could not be encoded certainly did
-not leave.
+`driver.NotSent` returns an `ErrNotSent` with the reason for it. That is a promise that
+nobody gets the message, now or later, which entitles the program to send again. One that
+could not be encoded certainly did not leave.
+
+Say so with that function, and not with two `%w`. A message can have code of its own to
+encode it, whose error is the program's and can be what became of another request. If
+that one was refused, this one was not.
 
 A `Send` gives up when `ctx` ends, whatever it waits for. The node ends every `ctx` as it
 closes, and then waits for each `Send` to return, so one that does not would keep the
@@ -125,7 +129,9 @@ func (d *udp) write(ctx context.Context, data []byte) error {
 	case d.writing <- struct{}{}:
 		defer func() { <-d.writing }()
 	case <-ctx.Done():
-		return fmt.Errorf("%w: %w", driver.ErrNotSent, ctx.Err())
+	}
+	if err := ctx.Err(); err != nil { // even if it was its turn as well
+		return driver.NotSent(err)
 	}
 
 	over := make(chan struct{})
@@ -139,11 +145,15 @@ func (d *udp) write(ctx context.Context, data []byte) error {
 		_ = d.conn.SetWriteDeadline(time.Time{}) // the next one has a ctx of its own
 	}
 	if errors.Is(err, os.ErrDeadlineExceeded) { // a datagram leaves as a whole or not at all
-		return fmt.Errorf("%w: %w", driver.ErrNotSent, cmp.Or(ctx.Err(), err))
+		return driver.NotSent(cmp.Or(ctx.Err(), err))
 	}
 	return err
 }
 ```
+
+It looks at `ctx` once more when its turn has come. What was given up while it was
+encoded, or while it waited, is not to leave, and a `select` that has the choice takes
+either.
 
 The deadline is that of the socket, and not of one write. So they take turns, and each
 clears what its `ctx` has left behind. Otherwise one that is given up would take others
@@ -151,6 +161,12 @@ along that nobody has given up.
 
 A write that failed for any other reason may have left or not, so its error is passed
 on as it is.
+
+A client library that has one connection for everybody knows no deadline either, and one
+that ended a write in the middle would have to end the connection. So leave the write to
+a goroutine, and wait for that or for `ctx`. Whoever comes next waits until it is done,
+and so overtakes nothing. [`mqttdriver`](../examples/brokers/mqttdriver/mqtt.go) and
+[`natsdriver`](../examples/brokers/natsdriver/nats.go) do that in `publish`.
 
 ## Receive
 
@@ -190,10 +206,14 @@ for sub := range d.subs {
 ```
 
 That is safe because `Deliver` returns quickly: it decodes, and never waits for
-the program. `driver.Match` compares names, and since every datagram comes past
-here, patterns cost nothing. A driver that has to look for matching topics does
-so on its own, for as long as somebody is subscribed. One that cannot refuses a
-name for which `driver.IsPattern` holds.
+the program. Decoding can run code of the program, though. It is
+[not supposed to](../README.md#whose-a-message-is) send or call anything there, but one
+day somebody will, and then this lock is held. So nothing that sends waits for it here. In
+a driver where it has to, it gives up when its `ctx` ends, like whoever waits for a write.
+
+`driver.Match` compares names, and since every datagram comes past here, patterns cost
+nothing. A driver that has to look for matching topics does so on its own, for as long as
+somebody is subscribed. One that cannot refuses a name for which `driver.IsPattern` holds.
 
 ## Answer requests
 
@@ -204,22 +224,24 @@ with the function that answers it:
 ```go
 s.conn.calls.Go(func() {
 	req := driver.Encoded{Topic: procedure, Data: data, Codec: n.codec}
-	s.h.Handle(context.Background(), req, func(_ context.Context, res any, err error) error {
+	s.h.Handle(context.Background(), req, func(ctx context.Context, res any, err error) error {
 		if err != nil {
-			return reply(refusal(err))
+			return reply(ctx, refusal(err))
 		}
 		encoded, err := n.codec.Marshal(res)
 		if err != nil {
-			return errors.Join(fmt.Errorf("encode the response: %w", err), reply(refusal(err)))
+			return errors.Join(fmt.Errorf("encode the response: %w", err), reply(ctx, refusal(err)))
 		}
-		return reply(answer{data: encoded})
+		return reply(ctx, answer{data: encoded})
 	})
 	clear(data)
 })
 ```
 
-Here `reply` hands the answer to whoever waits for it, or returns that there is no
-connection.
+Here `reply` hands the answer to whoever waits for it, or returns why not: that there is
+no connection, or that `ctx` has ended. It asks right before it does, as a `Send` does,
+because encoding a response takes its time as well. This `ctx` ends when the node has been
+closing for a second, and it is the only limit there is to how long an answer keeps it.
 
 `Handle` returns once the request has been answered, which can take the program a
 while. So it gets a goroutine of its own, and `Close` waits for all of those.
@@ -235,6 +257,23 @@ answer.
 A response that cannot be encoded is such an error as well. The request has been acted
 on by then, so it is a refusal, and never `ErrNotSent`.
 
+Whoever called waits for the answer, and returns it as it came:
+
+```go
+select {
+case <-ctx.Done():
+	return nil, ctx.Err()
+case a := <-answer:
+	if a.err != nil {
+		return nil, a.err
+	}
+	return driver.Encoded{Topic: ep.Name, Data: a.data, Codec: n.codec}, nil
+}
+```
+
+A driver decodes nothing that arrives, be it a message, a request or an answer. The
+package does, and so knows an answer it cannot read from a request that nobody got.
+
 ## Open and close
 
 ```go
@@ -249,6 +288,9 @@ func (d *udp) Close() error {
 	return err
 }
 ```
+
+`Open` has nothing to wait for here, so it does not look at its context. The package
+does, before and after.
 
 `Close` waits for what `Open` started, and works without it. By then the package
 has stopped every subscription and waited for every call and every answer, so
@@ -332,9 +374,18 @@ make:
   failed.
 - Waiting in `Send` until the connection is back or there is room, whatever the context
   says. The program stands still meanwhile, or cannot even close, and what leaves in the
-  end is old.
-- Looking at the context only as `Call` begins and while it waits for the answer.
-  Encoding takes its time too, and what was given up by then is not to be sent.
+  end is old. The suite sees that where `Interrupt` leaves no room. A broker that is
+  paused is a test of its own.
+- Looking at the context only as `Send` or `Call` begins, or leaving it to a `select`
+  that may as well take the other branch. Encoding takes its time too, and what was
+  given up by then is not to be sent, nor kept.
+- Leaving out the context of an answer. Hardly any ever ends, but that of a program that
+  closes does.
+- Holding a lock while a message is delivered that `Send` or `Call` waits for, whatever
+  the context says. If the program's own decoder looks something up, everything stands
+  still for good.
+- Returning an answer in a buffer that the next one is read into. It is decoded only
+  once `Call` has returned it.
 - Returning `context.Cause(ctx)` where `ctx.Err()` is asked for. The cause is the
   program's, and can be the `ErrNotSent` of another request.
 - Waiting for a connection in `Open`. Two programs that wait for each other never
@@ -343,6 +394,9 @@ make:
   the broker has confirmed the subscription.
 - Disconnecting while the last message, or the last answer, is still on its way
   through the client library.
+- Comparing names with a pattern that the broker has compared already. A program that
+  reads a topic by its name as well is sent each message twice, once for each, and then
+  hands both on to both.
 - Numbering the requests from 1 again in every run. The answer to one of the last
   run then passes for that to another of this one, unless each run has answers
   sent to a name of its own.
@@ -364,6 +418,9 @@ make:
 | NATS | a subject | the last message of each subject in a JetStream stream. Without JetStream, refuse it | request and reply, in a queue group |
 | ROS 2 | a topic, with a QoS that whoever makes the driver chooses per name | `TRANSIENT_LOCAL`, depth 1 | a service |
 | WebSocket | a name in each frame | the server keeps it | an id in each frame, to pair them |
+
+The first two are written out in [`examples/brokers`](../examples/brokers/README.md),
+with what it took and where it ends.
 
 A shared subscription, or a queue group, has a broker give each request to one of
 the programs that serve it. With an ordinary subscription all of them would act
@@ -403,6 +460,13 @@ func (l readOnly) Next() driver.Driver { return l.Driver }
 
 func (readOnly) DeclarePublisher(driver.Endpoint) (driver.Send, error) { return nil, errReadOnly }
 ```
+
+This one keeps a program from publishing, and not from calling, which can change as much
+on the other side. A layer that is there to keep something from happening has to
+implement every operation that does it.
+
+One that gives up on a call sooner than the program would returns `threepio.ErrNoAnswer`,
+which says that the request may have been acted on.
 
 The operations it does not mention are found behind it, by `driver.Find`. Inside
 a layer, use `driver.DeclarePublisher` and the like to reach the next driver,

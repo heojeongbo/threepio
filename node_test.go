@@ -266,6 +266,97 @@ threepio: serve "greenhouse/valve/set": there is no handler`)
 		x.True(ok)
 		x.Equal(&position{Open: true}, v)
 	})
+	t.Run("it does not open once ctx has ended, however far it has come", func(t *testing.T) {
+		// ends has the driver end ctx at one step, and say nothing of it.
+		type steps struct {
+			opened, received, stopped, closed int
+		}
+		for _, c := range []struct {
+			name string
+			at   func(at steps) bool
+			says string
+			want steps
+		}{
+			{"before it begins", func(at steps) bool { return at == steps{} }, "threepio: open the transport: context canceled", steps{0, 0, 0, 1}},
+			{"while the transport opens", func(at steps) bool { return at.opened == 1 && at.received == 0 }, "threepio: open: context canceled", steps{1, 0, 0, 1}},
+			{"as the first state starts to receive", func(at steps) bool { return at.received == 1 }, "threepio: open: context canceled", steps{1, 1, 1, 1}},
+			{"as the last one does", func(at steps) bool { return at.received == 2 }, "threepio: open: context canceled", steps{1, 2, 2, 1}},
+		} {
+			t.Run(c.name, func(t *testing.T) {
+				x := require.New(t)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				var is steps
+				step := func(count *int) {
+					if *count++; c.at(is) {
+						cancel()
+					}
+				}
+				n := newFaulty(t, faulty.Driver{
+					OnOpen: func(_ context.Context, next func(context.Context) error) error {
+						step(&is.opened)
+						return next(t.Context())
+					},
+					OnReceive: func(next driver.Receive) driver.Receive {
+						return func(s driver.Sink) (func() error, error) {
+							step(&is.received)
+							stop, err := next(s)
+							return func() error {
+								is.stopped++
+								return stop()
+							}, err
+						}
+					},
+					OnClose: func(next func() error) error {
+						is.closed++
+						return next()
+					},
+				})
+				threepio.NewState(n, temperature, time.Second)
+				threepio.NewState(n, door, threepio.NeverStale)
+				p := threepio.NewPublisher(n, temperature)
+				if c.at(is) {
+					cancel()
+				}
+
+				err := n.Open(ctx)
+				x.ErrorIs(err, context.Canceled)
+				x.EqualError(err, c.says)
+				x.Equal(c.want, is, "what has begun has ended too")
+				x.ErrorIs(p.Send(t.Context(), &reading{}), threepio.ErrClosed)
+			})
+		}
+	})
+	t.Run("what cannot be used is in its error all the same", func(t *testing.T) {
+		x := require.New(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		n := newFaulty(t, faulty.Driver{OnReceive: func(driver.Receive) driver.Receive {
+			return func(driver.Sink) (func() error, error) {
+				cancel()
+				return nil, errFault
+			}
+		}})
+		threepio.NewState(n, temperature, time.Second)
+		err := n.Open(ctx)
+		x.ErrorIs(err, errFault)
+		x.ErrorIs(err, context.Canceled)
+	})
+	t.Run("it has opened once it tells the hooks, whatever becomes of ctx then", func(t *testing.T) {
+		x := require.New(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		n := newFaulty(t, faulty.Driver{OnDeclare: func(ep *driver.Endpoint) error {
+			if ep.Name == door.Name {
+				return errFault
+			}
+			return nil
+		}})
+		n.Hooks.Unavailable = func(threepio.Endpoint, error) { cancel() }
+		threepio.NewPublisher(n, door, threepio.Optional())
+		p := threepio.NewPublisher(n, temperature)
+		x.NoError(n.Open(ctx))
+		x.ErrorIs(ctx.Err(), context.Canceled)
+		send(t, p, reading{21})
+	})
 	t.Run("ctx bounds opening and nothing after it", func(t *testing.T) {
 		x := require.New(t)
 		a, b := newPair(t)
@@ -316,6 +407,71 @@ func TestNode_Close(t *testing.T) {
 			x.NoError(n.Close())
 			x.ErrorIs(<-opened, threepio.ErrClosed)
 			x.ErrorIs(p.Send(t.Context(), &reading{}), threepio.ErrClosed)
+		})
+	})
+	t.Run("it waits until the hooks have heard what Open has to tell them", func(t *testing.T) {
+		for name, opens := range map[string]error{"it opens": nil, "it does not": errFault} {
+			t.Run(name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					x := require.New(t)
+					var order log
+					n := newFaulty(t, faulty.Driver{
+						OnDeclare: func(*driver.Endpoint) error { return errFault },
+						OnOpen:    func(context.Context, func(context.Context) error) error { return opens },
+					})
+					n.Hooks.Unavailable = func(ep threepio.Endpoint, _ error) {
+						time.Sleep(time.Second) // a log that takes its time
+						order.say(ep.Name)
+					}
+					threepio.NewPublisher(n, temperature, threepio.Optional())
+					threepio.NewPublisher(n, door, threepio.Optional())
+					go func() { _ = n.Open(t.Context()) }()
+					synctest.Wait()
+
+					x.NoError(n.Close())
+					order.say("closed")
+					synctest.Wait()
+					x.Equal([]string{temperature.Name, door.Name, "closed"}, order.all())
+				})
+			})
+		}
+	})
+	t.Run("so it does with what is declared too late, unless that is after it", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			x := require.New(t)
+			var order log
+			n, _ := newPair(t)
+			n.Hooks.Unavailable = func(ep threepio.Endpoint, _ error) {
+				time.Sleep(time.Second)
+				order.say(ep.Name)
+			}
+			open(t, n)
+			go func() { threepio.NewPublisher(n, temperature) }()
+			synctest.Wait()
+
+			x.NoError(n.Close())
+			order.say("closed")
+			threepio.NewPublisher(n, door)
+			x.Equal([]string{temperature.Name, "closed", door.Name}, order.all())
+		})
+	})
+	t.Run("whoever closes it as well waits as long, and hears the same", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			x := require.New(t)
+			n := newFaulty(t, faulty.Driver{OnClose: func(next func() error) error {
+				time.Sleep(time.Second)
+				return errors.Join(next(), errFault)
+			}})
+			open(t, n)
+			began := time.Now()
+			closed := make(chan error)
+			for range 3 {
+				go func() { closed <- n.Close() }()
+			}
+			for range 3 {
+				x.ErrorIs(<-closed, errFault)
+				x.Equal(time.Second, time.Since(began))
+			}
 		})
 	})
 	t.Run("it waits for whatever is in progress before it closes the transport", func(t *testing.T) {
@@ -409,6 +565,14 @@ func TestNode_Close(t *testing.T) {
 				n.Hooks.Unavailable = func(threepio.Endpoint, error) { panic("boom") }
 				threepio.NewPublisher(n, temperature, threepio.Optional())
 				_ = n.Open(t.Context())
+			}},
+			{"a hook that hears of what is declared too late", faulty.Driver{}, func(n *threepio.Node) {
+				n.Hooks.Unavailable = func(threepio.Endpoint, error) { panic("boom") }
+				_ = n.Open(t.Context())
+				threepio.NewPublisher(n, temperature)
+			}},
+			{"closing the transport", faulty.Driver{OnClose: func(func() error) error { panic("boom") }}, func(n *threepio.Node) {
+				_ = n.Close()
 			}},
 		} {
 			t.Run(c.name, func(t *testing.T) {

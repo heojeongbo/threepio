@@ -2,6 +2,7 @@ package threepio
 
 import (
 	"context"
+	"errors"
 
 	"github.com/heojeongbo/threepio/driver"
 )
@@ -26,6 +27,8 @@ func NewPublisher[T any](n *Node, t Topic[T], opts ...Option) *Publisher[T] {
 // receives it is not an error, and not something Send can know. It gives up when
 // ctx ends, and when the node closes.
 //
+// An error that is [ErrNotSent] says that nobody gets v. With any other it may have left.
+//
 // v is the caller's again when Send returns. Messages sent by one goroutine go
 // out in the order it sent them.
 func (p *Publisher[T]) Send(ctx context.Context, v *T) error {
@@ -37,7 +40,13 @@ func (p *Publisher[T]) Send(ctx context.Context, v *T) error {
 	defer cancel()
 
 	if err := p.publish(ctx, v); err != nil {
-		return p.wrap(p.n.because(err))
+		// Nobody refuses a message or fails to answer it, so an error that says so is about
+		// something else.
+		is := error(nil)
+		if errors.Is(err, ErrNotSent) {
+			is = ErrNotSent
+		}
+		return p.wrap(outcome{p.n.because(err), is})
 	}
 	return nil
 }

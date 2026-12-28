@@ -64,19 +64,26 @@ func newEndpoint(n *Node, op string, ep Endpoint, opts []Option) *endpoint {
 // Whatever has e has to be complete before that: once it is declared, an Open that
 // runs at the same time may start to use it.
 func (e *endpoint) declare(check, do func() error) {
-	if inTime := e.n.add(e, check, do); !inTime {
+	late := e.n.add(e, check, do)
+	if errors.Is(late, ErrOpened) {
+		defer e.n.opening.Done()
+	}
+	if late != nil {
 		e.unavailable()
 	}
 }
 
-// add does what declare says, with n.mu held. inTime is false if that is not
-// possible any more.
-func (n *Node) add(e *endpoint, check, do func() error) (inTime bool) {
+// add does what declare says, with n.mu held, or returns why it is too late for that.
+// Then the hook is still to be told, which it has Close wait for unless that has begun.
+func (n *Node) add(e *endpoint, check, do func() error) (late error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if err := n.phase.declarable(); err != nil {
-		e.cause.Store(&err)
-		return false
+	if late := n.phase.declarable(); late != nil {
+		e.cause.Store(&late)
+		if errors.Is(late, ErrOpened) {
+			n.opening.Add(1)
+		}
+		return late
 	}
 	err := cmp.Or(wellFormed(e.ep.Name), check())
 	if err != nil {
@@ -87,7 +94,7 @@ func (n *Node) add(e *endpoint, check, do func() error) (inTime bool) {
 	if err != nil {
 		e.refuse(err)
 	}
-	return true
+	return nil
 }
 
 // wellFormed refuses a name that looks like a pattern and is none. It would match
@@ -183,7 +190,7 @@ func (e *endpoint) enter(ctx context.Context, empty bool) error {
 		}
 	}
 	if err != nil {
-		return e.wrap(fmt.Errorf("%w: %w", driver.ErrNotSent, err))
+		return e.wrap(outcome{fmt.Errorf("%w: %w", ErrNotSent, err), ErrNotSent})
 	}
 	return nil
 }

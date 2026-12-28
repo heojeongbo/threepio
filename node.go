@@ -1,6 +1,7 @@
 package threepio
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -42,8 +43,10 @@ type Node struct {
 	// Open is still at it waits for that.
 	ready chan struct{}
 
-	// opening is held by Open, for Close to wait for.
-	opening sync.Mutex
+	// opening counts the Open in progress, and whoever declares something too late, with
+	// what each of them tells the hooks, for Close to wait for. It grows only under mu,
+	// and not once the node has been closed.
+	opening sync.WaitGroup
 
 	// mu guards what follows it. It is held while an endpoint is declared, which
 	// makes declarations one at a time, and never while anything is sent,
@@ -58,8 +61,8 @@ type Node struct {
 	// under mu and while the phase is open, so Close can wait for it.
 	busy sync.WaitGroup
 
-	closeOnce sync.Once
-	closeErr  error
+	closed   chan struct{} // closed once Close has done all it does
+	closeErr error         // written before that
 }
 
 // opener is a [feed], of whatever message type.
@@ -68,7 +71,8 @@ type opener interface {
 	close() error
 }
 
-// phase is how far a node has come. It only moves forward.
+// phase is how far a node has come. It only moves forward, and is phaseClosed if and
+// only if the ctx of the node has ended.
 type phase uint8
 
 const (
@@ -108,6 +112,9 @@ func (p phase) usable() error {
 // use no node on that transport. Several goroutines can call one at once, but what is
 // said of one endpoint is said in the order in which it happened.
 //
+// Close waits for those that are being called. Once it has returned there are no more,
+// but for what the program declares after that, which is said where it is done.
+//
 // A topic that a pattern has found counts as an endpoint of its own when its messages
 // cannot be decoded, so what is wrong with one is not said of the others.
 type Hooks struct {
@@ -126,16 +133,20 @@ type Hooks struct {
 
 	// Recovered is called when an endpoint that Failing was called for works again:
 	// the next message or request has come through, or the transport reports that
-	// they will. Of a [Stream] that nobody is subscribed to any more neither can be
-	// known, so it is not called before somebody is.
+	// they will. In that case nothing need have arrived yet, and what is known of a
+	// topic can still be from before. Of a [Stream] that nobody is subscribed to any
+	// more neither can be known, so it is not called before somebody is.
 	Recovered func(ep Endpoint)
 }
+
+// listen says whether anybody wants to hear what fails and what works again.
+func (h Hooks) listen() bool { return h.Failing != nil || h.Recovered != nil }
 
 // New returns a node on the transport of d. The node owns d and closes it. For
 // several transports at once, see [Mux].
 func New(d driver.Driver) *Node {
 	ctx, cancel := context.WithCancelCause(context.Background())
-	return &Node{d: d, ctx: ctx, cancel: cancel, ready: make(chan struct{})}
+	return &Node{d: d, ctx: ctx, cancel: cancel, ready: make(chan struct{}), closed: make(chan struct{})}
 }
 
 // Open connects to the transport and starts receiving what the node's states
@@ -143,35 +154,20 @@ func New(d driver.Driver) *Node {
 //
 // It fails if the transport cannot be opened, if any endpoint is declared wrongly,
 // and if any that is not [Optional] cannot be used, with an error that names all
-// of those. The node is closed then. ctx bounds opening and nothing after it.
+// of those. The node is closed then. ctx bounds opening and nothing after it: if it
+// ends before all of that is done, that is an error too. Then the hooks are told, and
+// if it ends as late as that it makes no difference.
 func (n *Node) Open(ctx context.Context) error {
-	begun, err := n.open(ctx)
-	if !begun {
+	if err := n.begin(); err != nil {
 		return err
 	}
-	for _, e := range n.refused {
-		if e.optional {
-			e.unavailable()
-		}
-	}
-	if err != nil {
+	if err := n.start(ctx); err != nil {
 		return errors.Join(err, n.Close())
 	}
 	return nil
 }
 
-// open does the part of Open that Close waits for. begun is false if there is
-// nothing to do, because the node has been opened or closed before.
-func (n *Node) open(ctx context.Context) (begun bool, err error) {
-	n.opening.Lock()
-	defer n.opening.Unlock()
-	if err := n.begin(); err != nil {
-		return false, err
-	}
-	return true, n.start(ctx)
-}
-
-// begin ends declaring.
+// begin ends declaring. From then on Close waits for start to return.
 func (n *Node) begin() error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
@@ -179,7 +175,21 @@ func (n *Node) begin() error {
 		return err
 	}
 	n.phase = phaseOpening
+	n.opening.Add(1)
 	return nil
+}
+
+// start opens the node, and tells the hook what the program has to do without,
+// whatever comes of it.
+func (n *Node) start(ctx context.Context) error {
+	defer n.opening.Done()
+	err := n.connect(ctx)
+	for _, e := range n.refused {
+		if e.optional {
+			e.unavailable()
+		}
+	}
+	return err
 }
 
 // missing returns an error that names every endpoint the program needs and
@@ -194,26 +204,35 @@ func (n *Node) missing() error {
 	return errors.Join(errs...)
 }
 
-func (n *Node) start(ctx context.Context) error {
+// connect opens the transport and starts to receive. It looks at ctx before every step
+// and after the last one, so that a driver has to do so only while it waits.
+func (n *Node) connect(ctx context.Context) error {
 	if err := n.missing(); err != nil {
 		return err
 	}
 	ctx, cancel := n.bind(ctx)
 	defer cancel()
-	if err := n.d.Open(ctx); err != nil {
+	err := ctx.Err()
+	if err == nil {
+		err = n.d.Open(ctx)
+	}
+	if err != nil {
 		return fmt.Errorf("threepio: open the transport: %w", n.because(err))
 	}
 	for _, f := range n.feeds {
-		f.open()
+		if ctx.Err() == nil {
+			f.open()
+		}
 	}
-	if err := n.missing(); err != nil {
-		return err
-	}
+	err = n.missing()
 
 	n.mu.Lock()
 	defer n.mu.Unlock()
-	if n.phase == phaseClosed {
-		return ErrClosed
+	if over := cmp.Or(n.ctx.Err(), ctx.Err()); over != nil {
+		err = errors.Join(err, fmt.Errorf("threepio: open: %w", n.because(over)))
+	}
+	if err != nil {
+		return err
 	}
 	n.phase = phaseOpen
 	close(n.ready)
@@ -224,26 +243,37 @@ func (n *Node) start(ctx context.Context) error {
 // closes the transport. An Open in progress is given up.
 //
 // It returns what went wrong on the way, and the same error every time it is
-// called. It waits for handlers, so it must not be called from one, and one that
-// takes no notice of its ctx keeps it waiting.
+// called. It waits for handlers, so it must not be called from one, nor from a hook,
+// and a handler that takes no notice of its ctx keeps it waiting.
 func (n *Node) Close() error {
-	n.closeOnce.Do(func() {
-		n.mu.Lock()
-		n.phase = phaseClosed
-		n.mu.Unlock()
-		n.cancel(ErrClosed)
-
-		n.opening.Lock()
-		defer n.opening.Unlock()
-
-		var errs []error
-		for _, f := range slices.Backward(n.feeds) {
-			errs = append(errs, f.close())
-		}
-		n.busy.Wait()
-		n.closeErr = errors.Join(append(errs, n.d.Close())...)
-	})
+	if n.end() {
+		defer close(n.closed)
+		n.closeErr = n.shut()
+		return n.closeErr
+	}
+	<-n.closed
 	return n.closeErr
+}
+
+// end has whatever is in progress end, and says whether nobody has before.
+func (n *Node) end() (first bool) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	first = n.phase != phaseClosed
+	n.phase = phaseClosed
+	n.cancel(ErrClosed)
+	return first
+}
+
+// shut waits until all of that has ended, and closes the transport.
+func (n *Node) shut() error {
+	n.opening.Wait()
+	var errs []error
+	for _, f := range slices.Backward(n.feeds) {
+		errs = append(errs, f.close())
+	}
+	n.busy.Wait()
+	return errors.Join(append(errs, n.d.Close())...)
 }
 
 // enter counts one use of the node, which Close waits for. Unless it fails,

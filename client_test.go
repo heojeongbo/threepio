@@ -14,7 +14,36 @@ import (
 	"github.com/heojeongbo/threepio"
 	"github.com/heojeongbo/threepio/driver"
 	"github.com/heojeongbo/threepio/internal/faulty"
+	"github.com/heojeongbo/threepio/memory"
 )
+
+// decodes is a message with something done to what it is decoded into, just before.
+type decodes struct {
+	driver.Message
+	before func(v any)
+}
+
+func (d decodes) Decode(v any) error {
+	d.before(v)
+	return d.Message.Decode(v)
+}
+
+// outcomes returns what err says of a request, which has to be one thing at most.
+func outcomes(err error) (says []error) {
+	for _, outcome := range []error{threepio.ErrNotSent, threepio.ErrNoAnswer, threepio.ErrRefused} {
+		if errors.Is(err, outcome) {
+			says = append(says, outcome)
+		}
+	}
+	return says
+}
+
+// unreadable is a response whose decoder needs something else first, and fails with that.
+type unreadable struct{ why error }
+
+func (u *unreadable) UnmarshalJSON([]byte) error {
+	return &fs.PathError{Op: "open", Path: "the door", Err: u.why}
+}
 
 func TestClient_Call(t *testing.T) {
 	// never answers, but for its context.
@@ -144,9 +173,9 @@ func TestClient_Call(t *testing.T) {
 	failing := func(t *testing.T, err error) *threepio.Client[valveRequest, valveResponse] {
 		t.Helper()
 		n := newFaulty(t, faulty.Driver{OnCall: func(driver.Call) driver.Call {
-			return func(ctx context.Context, _, _ any) error {
+			return func(ctx context.Context, _ any) (driver.Message, error) {
 				<-ctx.Done()
-				return err
+				return nil, err
 			}
 		}})
 		c := threepio.NewClient(n, setValve, time.Second)
@@ -166,9 +195,9 @@ func TestClient_Call(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			x := require.New(t)
 			n := newFaulty(t, faulty.Driver{OnCall: func(driver.Call) driver.Call {
-				return func(ctx context.Context, _, _ any) error {
+				return func(ctx context.Context, _ any) (driver.Message, error) {
 					<-ctx.Done()
-					return fmt.Errorf("%w: %w", threepio.ErrNotSent, ctx.Err())
+					return nil, fmt.Errorf("%w: %w", threepio.ErrNotSent, ctx.Err())
 				}
 			}})
 			c := threepio.NewClient(n, setValve, time.Hour)
@@ -185,6 +214,84 @@ func TestClient_Call(t *testing.T) {
 			x.ErrorIs(err, threepio.ErrNotSent)
 			x.ErrorIs(err, threepio.ErrClosed, "the caller's own context has not ended")
 			x.NotErrorIs(err, threepio.ErrNoAnswer)
+		})
+	})
+	t.Run("an answer that cannot be decoded says nothing of another request", func(t *testing.T) {
+		for _, became := range []error{threepio.ErrNotSent, threepio.ErrNoAnswer, threepio.ErrRefused} {
+			t.Run(became.Error(), func(t *testing.T) {
+				x := require.New(t)
+				reads := faulty.Driver{OnCall: func(next driver.Call) driver.Call {
+					return func(ctx context.Context, req any) (driver.Message, error) {
+						m, err := next(ctx, req)
+						return decodes{m, func(v any) { v.(*unreadable).why = became }}, err
+					}
+				}}
+				net := memory.NewNetwork(driver.JSON)
+				a, b := newNode(t, reads.On(net.Driver())), newNode(t, net.Driver())
+				c := threepio.NewClient(a, threepio.Procedure[valveRequest, unreadable](setValve), time.Second)
+				handled := 0
+				threepio.Handle(b, setValve, func(ctx context.Context, req *valveRequest) (*valveResponse, error) {
+					handled++
+					return set(ctx, req)
+				})
+				open(t, a, b)
+
+				_, err := c.Call(t.Context(), &valveRequest{30})
+				x.Equal(1, handled)
+				x.Empty(outcomes(err), "it is not one to ask again for")
+				x.EqualError(err, `threepio: call "greenhouse/valve/set": decode the answer: open the door: `+became.Error())
+				var why *fs.PathError
+				x.ErrorAs(err, &why, "all else the decoder says is there")
+			})
+		}
+	})
+	t.Run("it never says two things at once", func(t *testing.T) {
+		for _, c := range []struct {
+			name string
+			err  error
+			says []error
+		}{
+			{
+				"a refusal that passes on what the handler came to",
+				fmt.Errorf("%w: ask the pump: %w", threepio.ErrRefused, threepio.ErrNotSent),
+				[]error{threepio.ErrRefused},
+			},
+			{
+				"a request that could not be encoded for want of an answer to another",
+				fmt.Errorf("%w: encode the request: %w", threepio.ErrNotSent, threepio.ErrNoAnswer),
+				[]error{threepio.ErrNotSent},
+			},
+			{
+				"a request that could not be encoded because another one was refused",
+				driver.NotSent(fmt.Errorf("encode the request: %w", threepio.ErrRefused)),
+				[]error{threepio.ErrNotSent},
+			},
+			{
+				"a layer that gave up on it",
+				fmt.Errorf("it takes too long: %w", threepio.ErrNoAnswer),
+				[]error{threepio.ErrNoAnswer},
+			},
+		} {
+			t.Run(c.name, func(t *testing.T) {
+				x := require.New(t)
+				n := newFaulty(t, faulty.Driver{OnCall: func(driver.Call) driver.Call {
+					return func(context.Context, any) (driver.Message, error) { return nil, c.err }
+				}})
+				valve := threepio.NewClient(n, setValve, time.Second)
+				open(t, n)
+				_, err := valve.Call(t.Context(), &valveRequest{30})
+				x.Equal(c.says, outcomes(err))
+				x.EqualError(err, `threepio: call "greenhouse/valve/set": `+c.err.Error())
+			})
+		}
+		t.Run("a procedure the transport could not declare", func(t *testing.T) {
+			x := require.New(t)
+			refused := fmt.Errorf("ask the broker for it: %w", threepio.ErrRefused)
+			n := newFaulty(t, faulty.Driver{OnDeclare: func(*driver.Endpoint) error { return refused }})
+			valve := threepio.NewClient(n, setValve, time.Second, threepio.Optional())
+			open(t, n)
+			_, err := valve.Call(t.Context(), &valveRequest{30})
+			x.Equal([]error{threepio.ErrNotSent}, outcomes(err))
 		})
 	})
 	t.Run("a transport that failed is not a missing answer", func(t *testing.T) {

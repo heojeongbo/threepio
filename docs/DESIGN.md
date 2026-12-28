@@ -118,6 +118,20 @@ the reason. If that one was not sent, the reason says so, and the others may hav
 done all the same. So `Call` has the reason in its error, for whoever wants to know why,
 and keeps it from answering for the request itself.
 
+**A driver carries, and the package decodes.** The decoder of a message is the program's
+own code, and can fail for reasons of its own, among them that another request was not
+sent. If a driver decoded the answers it returns, that would come out of it as what became
+of the request, and each driver would have to know better. So it returns an answer as it
+came, just as it hands over messages and requests.
+
+**Decoding is not the place to ask.** A message is decoded where it arrives, since what it
+is made of is the driver's, which uses it again for the next one. A decoder that asks for
+something, such as a value to correct a reading by, then waits for an answer on the very
+goroutine that would receive it. To allow that, every message would have to be copied and
+queued for another goroutine, on every transport, for the few that need more than their
+own bytes. Whoever reads a subscription has a goroutine of its own already, and
+[asks there](../README.md#whose-a-message-is).
+
 **A state has an age.** What is there and what is true now are the same thing
 only while messages keep coming. `NewState` asks for the age because there is no
 good default, and a topic published on change says `NeverStale` where everybody

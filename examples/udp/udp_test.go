@@ -111,6 +111,24 @@ func TestDriver_Refuses(t *testing.T) {
 threepio: call "greenhouse/valve/set": the transport does not call: unsupported operation`)
 }
 
+// refused is a message that cannot be encoded, because of what became of a request.
+type refused struct{}
+
+func (refused) MarshalJSON() ([]byte, error) { return nil, driver.ErrRefused }
+
+func TestDriver_NotSent(t *testing.T) {
+	x := require.New(t)
+	d := udp.New(listen(t), nil)
+	defer d.Close()
+	send, err := driver.DeclarePublisher(d, driver.Endpoint{Name: "x"})
+	x.NoError(err)
+	x.NoError(d.Open(t.Context()))
+
+	err = send(t.Context(), &refused{})
+	x.ErrorIs(err, driver.ErrNotSent)
+	x.NotErrorIs(err, driver.ErrRefused, "the message was not")
+}
+
 func TestDriver_Send(t *testing.T) {
 	x := require.New(t)
 	conn := listen(t)

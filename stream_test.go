@@ -480,6 +480,27 @@ func TestHooks(t *testing.T) {
 		send(t, south, reading{21})
 		x.Equal([]string{"house/south/greenhouse/temperature works again"}, said.all()[1:])
 	})
+	t.Run("nor does a topic of one work again because nobody reads it for a while", func(t *testing.T) {
+		x := require.New(t)
+		var said log
+		a, b := newPair(t)
+		b.Hooks = said.trouble()
+		south := threepio.NewPublisher(a, temperature.Under("house/south"))
+		southWrong := threepio.NewPublisher(a, threepio.Topic[words](temperature).Under("house/south"))
+		all := threepio.NewStream(b, temperature.Under("house/{name}"))
+		open(t, a, b)
+		for range 2 {
+			sub, err := all.Subscribe(1)
+			x.NoError(err)
+			send(t, southWrong, words{"warm"})
+			x.NoError(sub.Close())
+		}
+		x.Len(said.all(), 1, "it has been said")
+		_, err := all.Subscribe(1)
+		x.NoError(err)
+		send(t, south, reading{21})
+		x.Equal([]string{"house/south/greenhouse/temperature works again"}, said.all()[1:])
+	})
 	t.Run("a node that closes says neither", func(t *testing.T) {
 		x := require.New(t)
 		var said log

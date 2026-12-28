@@ -77,7 +77,7 @@ func (d *udp) DeclarePublisher(ep driver.Endpoint) (driver.Send, error) {
 	return func(ctx context.Context, v any) error {
 		message, err := driver.JSON.Marshal(v)
 		if err != nil {
-			return fmt.Errorf("%w: encode the message: %w", driver.ErrNotSent, err)
+			return driver.NotSent(fmt.Errorf("encode the message: %w", err))
 		}
 		// It cannot fail: a string and valid JSON.
 		data, _ := json.Marshal(packet{Topic: ep.Name, Message: message})
@@ -93,7 +93,9 @@ func (d *udp) write(ctx context.Context, data []byte) error {
 	case d.writing <- struct{}{}:
 		defer func() { <-d.writing }()
 	case <-ctx.Done():
-		return fmt.Errorf("%w: %w", driver.ErrNotSent, ctx.Err())
+	}
+	if err := ctx.Err(); err != nil { // even if it was its turn as well
+		return driver.NotSent(err)
 	}
 
 	over := make(chan struct{})
@@ -107,7 +109,7 @@ func (d *udp) write(ctx context.Context, data []byte) error {
 		_ = d.conn.SetWriteDeadline(time.Time{}) // the next one has a ctx of its own
 	}
 	if errors.Is(err, os.ErrDeadlineExceeded) { // a datagram leaves as a whole or not at all
-		return fmt.Errorf("%w: %w", driver.ErrNotSent, cmp.Or(ctx.Err(), err))
+		return driver.NotSent(cmp.Or(ctx.Err(), err))
 	}
 	return err
 }

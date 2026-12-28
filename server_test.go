@@ -160,9 +160,9 @@ func TestHandle(t *testing.T) {
 					}
 				},
 				OnCall: func(driver.Call) driver.Call {
-					return func(ctx context.Context, _, _ any) error {
+					return func(ctx context.Context, _ any) (driver.Message, error) {
 						<-ctx.Done()
-						return ctx.Err()
+						return nil, ctx.Err()
 					}
 				},
 			})

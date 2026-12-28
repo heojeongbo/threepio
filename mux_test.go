@@ -108,6 +108,21 @@ func TestMux(t *testing.T) {
 		x.NoError(n.Close())
 		x.Equal([]string{"open first", "open second", "close second", "close first"}, l.all())
 	})
+	t.Run("none is opened any more once that has been given up", func(t *testing.T) {
+		x := require.New(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		opened := 0
+		slow := faulty.Driver{OnOpen: func(ctx context.Context, next func(context.Context) error) error {
+			opened++
+			cancel()
+			return next(context.WithoutCancel(ctx))
+		}}
+		net := memory.NewNetwork(driver.JSON)
+		n := newNode(t, threepio.Mux(slow.On(net.Driver()), threepio.Route{Match: isValve, Driver: slow.On(net.Driver())}))
+		x.ErrorIs(n.Open(ctx), context.Canceled)
+		x.Equal(1, opened)
+	})
 	t.Run("if one does not open none stays open", func(t *testing.T) {
 		x := require.New(t)
 		var l log

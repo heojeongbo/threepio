@@ -22,6 +22,11 @@ type Endpoint = driver.Endpoint
 // the message for a transport that compares it, and a strict [driver.Codec] refuses
 // what does not fit.
 //
+// T can have code of its own to decode it, such as an UnmarshalJSON. That runs where
+// messages arrive, so like a hook it returns quickly and uses no node on that transport.
+// What else it takes to make sense of a message, such as how far a sensor is off, is asked
+// for where the message is read. See the example of [Stream].
+//
 // An Endpoint from elsewhere is converted: threepio.Topic[Reading](ep).
 type Topic[T any] driver.Endpoint
 

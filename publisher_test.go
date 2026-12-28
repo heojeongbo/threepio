@@ -2,6 +2,7 @@ package threepio_test
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -53,5 +54,35 @@ func TestPublisher_Send(t *testing.T) {
 		x.ErrorIs(err, errFault)
 		x.NotErrorIs(err, threepio.ErrNotSent)
 		x.EqualError(err, `threepio: publish "greenhouse/temperature": fault`)
+	})
+	t.Run("an error says at most that it was not sent", func(t *testing.T) {
+		for _, c := range []struct {
+			name string
+			err  error
+			says []error
+		}{
+			{
+				"it could not be encoded, for what it needs was refused",
+				fmt.Errorf("%w: encode the message: %w", threepio.ErrNotSent, threepio.ErrRefused),
+				[]error{threepio.ErrNotSent},
+			},
+			{
+				"the transport failed as another one did",
+				fmt.Errorf("the line is dead: %w", threepio.ErrNoAnswer),
+				nil,
+			},
+		} {
+			t.Run(c.name, func(t *testing.T) {
+				x := require.New(t)
+				n := newFaulty(t, faulty.Driver{OnSend: func(driver.Send) driver.Send {
+					return func(context.Context, any) error { return c.err }
+				}})
+				p := threepio.NewPublisher(n, temperature)
+				open(t, n)
+				err := p.Send(t.Context(), &reading{21})
+				x.Equal(c.says, outcomes(err))
+				x.EqualError(err, `threepio: publish "greenhouse/temperature": `+c.err.Error())
+			})
+		}
 	})
 }

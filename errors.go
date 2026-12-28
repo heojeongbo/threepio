@@ -13,7 +13,8 @@ var (
 
 	// ErrNoAnswer says that a request was sent and no answer came in time. The
 	// other side may have acted on it, so sending it again is only safe if doing
-	// it twice is.
+	// it twice is. A layer that does not wait as long as the program would returns it
+	// as well.
 	ErrNoAnswer = errors.New("no answer")
 
 	// ErrRefused says that the other side answered a request with an error. It may
@@ -34,17 +35,24 @@ var (
 	ErrClosed = errors.New("the node is closed")
 )
 
-// reason is why somebody who waited for an answer gave up. It matches whatever the
-// error in it does, but for what becomes of a request. A program can end one because
-// of what another came to, and that says nothing about the one it ends.
-type reason struct{ error }
-
-func (r reason) Is(target error) bool {
-	switch target {
-	case ErrNotSent, ErrNoAnswer, ErrRefused:
-		return false
-	}
-	return errors.Is(r.error, target)
+// outcome is an error that says what became of one request: is, which is one of
+// [ErrNotSent], [ErrNoAnswer] and [ErrRefused], or nil if none of them is known.
+//
+// Nothing that is in it can say so in its place. Some of that comes from the program,
+// such as why it gave up on a request, or why a message of its own could not be
+// encoded or decoded. That can be what became of another request, and says nothing
+// about this one. For everything else it matches whatever the error in it does.
+type outcome struct {
+	error
+	is error
 }
 
-func (r reason) As(target any) bool { return errors.As(r.error, target) }
+func (o outcome) Is(target error) bool {
+	switch target {
+	case ErrNotSent, ErrNoAnswer, ErrRefused:
+		return target == o.is
+	}
+	return errors.Is(o.error, target)
+}
+
+func (o outcome) As(target any) bool { return errors.As(o.error, target) }

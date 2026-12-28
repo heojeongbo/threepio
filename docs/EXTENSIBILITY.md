@@ -98,8 +98,9 @@ setting names an implementation. So there can be two of anything: two transports
 in a program, two programs in a test, a node for each of a hundred peers.
 
 **Message types end at the node.** A program that sends the wrong type does not
-compile. A driver is given `any` and leaves it to a codec, so a type that is yet to
-be written is nothing it has to hear of.
+compile. A driver is given `any` to send and leaves it to a codec, and what arrives it
+hands over without having looked at it. So a type that is yet to be written is nothing it
+has to hear of.
 
 **What a driver has to do is a test.** Whoever adds a transport need not know what
 the others have in common. [`drivertest`](../drivertest) does, and runs here on
@@ -176,6 +177,13 @@ For whoever changes the package and does not want to break those who use it:
 A field that a driver has to honour is not enough by itself. A driver from before
 would take the endpoint and leave that part out, which is what nobody notices.
 That takes an interface, as above, so that the package can see who knows of it.
+
+`Caller` is the one that has changed all the same, in v0.3.0. Until then a driver decoded
+the answer to a request, and an error of the program's own decoder came out of it like one
+of the transport. It could say that the request was never sent. With another interface
+next to `Caller`, the drivers from before would have kept that mistake without anybody
+noticing. As it is, none of them compiles until somebody has looked at it. That was for
+v0, and once there is a v1 it takes a v2.
 
 ## Where it ends
 

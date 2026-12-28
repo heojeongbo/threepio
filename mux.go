@@ -63,6 +63,9 @@ func (m *mux) drivers() []driver.Driver {
 
 func (m *mux) Open(ctx context.Context) error {
 	for _, d := range m.drivers() {
+		if err := ctx.Err(); err != nil { // the one before has taken its time
+			return err
+		}
 		if err := d.Open(ctx); err != nil {
 			return err
 		}

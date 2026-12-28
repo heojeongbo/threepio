@@ -1,6 +1,7 @@
 package drivertest
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -50,6 +52,24 @@ func connectionless() suite {
 	s := correct()
 	s.Interrupt = nil
 	return s
+}
+
+// forever is longer than any check waits. See try for why it takes no time.
+const forever = time.Hour
+
+// room is space for n at once. Whoever finds none waits, and is seen to wait in a bubble of
+// synctest, as it is not for a [sync.Mutex]. It goes on when nobody waits for it any more.
+func room(n int) (enter func() (leave func())) {
+	// It belongs to the bubble in which it is first used.
+	taken := sync.OnceValue(func() chan struct{} { return make(chan struct{}, n) })
+	return func() (leave func()) {
+		select {
+		case taken() <- struct{}{}:
+			return func() { <-taken() }
+		case <-time.After(forever):
+			return func() {}
+		}
+	}
 }
 
 // queue is what a driver holds back while there is no connection, which it must
@@ -120,12 +140,36 @@ type (
 func (quietSink) Fail(error)    {}
 func (quietHandler) Fail(error) {}
 
+// reused is an answer whose bytes the driver has used for the next one.
+type reused struct{ atomic.Pointer[driver.Message] }
+
+func (r *reused) Name() string       { return "" }
+func (r *reused) Decode(v any) error { return (*r.Load()).Decode(v) }
+
+// allTheSame sends what has been given up before it left, and says that it has not.
+func allTheSame(next driver.Send) driver.Send {
+	return func(ctx context.Context, v any) error {
+		err := next(context.WithoutCancel(ctx), v)
+		if ctx.Err() != nil {
+			return driver.ErrNotSent
+		}
+		return err
+	}
+}
+
 // into returns an OnReceive that has the driver receive into what f makes of the
 // sink.
 func into(f func(s driver.Sink) driver.Sink) func(driver.Receive) driver.Receive {
 	return func(next driver.Receive) driver.Receive {
 		return func(s driver.Sink) (func() error, error) { return next(f(s)) }
 	}
+}
+
+// answers returns an OnHandle that has f answer.
+func answers(f func(ctx context.Context, answer driver.Answer, res any, err error) error) func(driver.Handler) driver.Handler {
+	return faulty.Handle(func(ctx context.Context, h driver.Handler, m driver.Message, answer driver.Answer) {
+		h.Handle(ctx, m, func(ctx context.Context, res any, err error) error { return f(ctx, answer, res, err) })
+	})
 }
 
 // observed is a message that tells when it has been decoded.
@@ -144,6 +188,7 @@ type spy struct {
 	testing.TB
 	failure string
 	skipped bool
+	took    time.Duration
 }
 
 func (s *spy) Helper() {}
@@ -172,8 +217,7 @@ func skips(t *testing.T, s suite, check string) {
 	require.True(t, try(t, s, check).skipped, "there is no saying")
 }
 
-// failure returns what the check says against s. What is not going to happen is
-// not waited for as long as it may take where it is.
+// failure returns what the check says against s.
 func failure[M, Req, Res any](t *testing.T, s Suite[M, Req, Res], check string) string {
 	t.Helper()
 	s.Patience = 250 * time.Millisecond
@@ -181,19 +225,29 @@ func failure[M, Req, Res any](t *testing.T, s Suite[M, Req, Res], check string) 
 }
 
 // try runs the check of that name, and returns what came of it.
+//
+// It does so in a bubble of synctest, where time passes only while everybody waits. So
+// nothing comes too late because the machine is busy, and what a check waits for in vain
+// takes no time.
 func try[M, Req, Res any](t *testing.T, s Suite[M, Req, Res], name string) *spy {
 	t.Helper()
+	spy := &spy{}
 	for _, c := range s.checks() {
 		if c.name != name {
 			continue
 		}
-		spy := &spy{TB: t}
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			s.try(spy, c)
-		}()
-		<-done
+		synctest.Test(t, func(t *testing.T) {
+			spy.TB = t
+			began := time.Now()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				s.try(spy, c)
+			}()
+			<-done
+			spy.took = time.Since(began)
+			time.Sleep(100 * forever) // until what a broken driver has left running has ended
+		})
 		return spy
 	}
 	require.FailNow(t, "there is no such check", name)
@@ -202,7 +256,7 @@ func try[M, Req, Res any](t *testing.T, s Suite[M, Req, Res], name string) *spy 
 
 func celsius(v any) int { return v.(*reading).Celsius }
 
-func linger(ctx context.Context) { <-ctx.Done() }
+func linger() { time.Sleep(forever) }
 
 func TestSuite_PassesACorrectDriver(t *testing.T) {
 	correct().Run(t)
@@ -315,12 +369,10 @@ func TestSuite_FailsAFaultyDriver(t *testing.T) {
 			"subscriptions start and stop all at once",
 			"one waits for another to stop",
 			func() faulty.Driver {
-				var one sync.Mutex
+				one := room(1)
 				return faulty.Driver{OnReceive: func(next driver.Receive) driver.Receive {
 					return func(s driver.Sink) (func() error, error) {
-						if !one.TryLock() {
-							<-t.Context().Done()
-						}
+						one() // and leaves it to nobody
 						return next(s)
 					}
 				}}
@@ -417,9 +469,36 @@ func TestSuite_FailsAFaultyDriver(t *testing.T) {
 			"every call gets the answer to its own request",
 			"every call gets the same answer",
 			faulty.Driver{OnCall: func(next driver.Call) driver.Call {
-				return func(ctx context.Context, _, res any) error { return next(ctx, &request{Percent: 1}, res) }
+				return func(ctx context.Context, _ any) (driver.Message, error) { return next(ctx, &request{Percent: 1}) }
 			}},
 			"call 1 got &{Percent:2}, not &{Percent:4}",
+		},
+		{
+			"every call gets the answer to its own request",
+			"it reads the next answer into the bytes of the last one",
+			func() faulty.Driver {
+				var buffer reused
+				return faulty.Driver{OnCall: func(next driver.Call) driver.Call {
+					return func(ctx context.Context, req any) (driver.Message, error) {
+						m, err := next(ctx, req)
+						if err == nil {
+							buffer.Store(&m)
+						}
+						return &buffer, err
+					}
+				}}
+			}(),
+			", not &{Percent:",
+		},
+		{
+			"every call gets the answer to its own request",
+			"it returns something else for an answer",
+			faulty.Driver{OnCall: func(next driver.Call) driver.Call {
+				return func(context.Context, any) (driver.Message, error) {
+					return driver.Encoded{Data: []byte("{"), Codec: driver.JSON}, nil
+				}
+			}},
+			"decode the answer: unexpected end of JSON input",
 		},
 		{
 			"every call gets the answer to its own request",
@@ -460,7 +539,7 @@ func TestSuite_FailsAFaultyDriver(t *testing.T) {
 			"a call nobody answers ends",
 			"it says it was answered",
 			faulty.Driver{OnCall: func(driver.Call) driver.Call {
-				return func(context.Context, any, any) error { return nil }
+				return func(context.Context, any) (driver.Message, error) { return driver.Encoded{}, nil }
 			}},
 			"it returned <nil>",
 		},
@@ -468,9 +547,9 @@ func TestSuite_FailsAFaultyDriver(t *testing.T) {
 			"a call nobody answers ends",
 			"it takes no notice of its context",
 			faulty.Driver{OnCall: func(driver.Call) driver.Call {
-				return func(context.Context, any, any) error {
-					<-t.Context().Done()
-					return nil
+				return func(context.Context, any) (driver.Message, error) {
+					time.Sleep(forever)
+					return nil, errFault
 				}
 			}},
 			"the call did not return within 250ms",
@@ -479,12 +558,12 @@ func TestSuite_FailsAFaultyDriver(t *testing.T) {
 			"a call that is given up returns, and does not say it was not sent",
 			"it says it was not sent",
 			faulty.Driver{OnCall: func(next driver.Call) driver.Call {
-				return func(ctx context.Context, req, res any) error {
-					err := next(ctx, req, res)
+				return func(ctx context.Context, req any) (driver.Message, error) {
+					m, err := next(ctx, req)
 					if err != nil {
-						return fmt.Errorf("%w: %w", driver.ErrNotSent, err)
+						return nil, fmt.Errorf("%w: %w", driver.ErrNotSent, err)
 					}
-					return nil
+					return m, nil
 				}
 			}},
 			"it returned not sent: context canceled",
@@ -493,11 +572,12 @@ func TestSuite_FailsAFaultyDriver(t *testing.T) {
 			"a call that is given up returns, and does not say it was not sent",
 			"it says why the caller gave up, which is what another call came to",
 			faulty.Driver{OnCall: func(next driver.Call) driver.Call {
-				return func(ctx context.Context, req, res any) error {
-					if err := next(ctx, req, res); err != nil {
-						return fmt.Errorf("%w: %w", err, context.Cause(ctx))
+				return func(ctx context.Context, req any) (driver.Message, error) {
+					m, err := next(ctx, req)
+					if err != nil {
+						return nil, fmt.Errorf("%w: %w", err, context.Cause(ctx))
 					}
-					return nil
+					return m, nil
 				}
 			}},
 			"it returned context canceled: another request was not sent, which is not the error of its context alone",
@@ -506,18 +586,18 @@ func TestSuite_FailsAFaultyDriver(t *testing.T) {
 			"a call that is given up returns, and does not say it was not sent",
 			"its answer goes to the next call",
 			func() faulty.Driver {
-				var unread atomic.Pointer[response]
+				var unread atomic.Pointer[driver.Encoded]
 				return faulty.Driver{OnCall: func(next driver.Call) driver.Call {
-					return func(ctx context.Context, req, res any) error {
+					return func(ctx context.Context, req any) (driver.Message, error) {
 						if old := unread.Swap(nil); old != nil {
-							*res.(*response) = *old
-							return nil
+							return old, nil
 						}
-						err := next(ctx, req, res)
+						m, err := next(ctx, req)
 						if err != nil {
-							unread.Store(&response{Percent: req.(*request).Percent * 2})
+							data := fmt.Appendf(nil, `{"Percent":%d}`, req.(*request).Percent*2)
+							unread.Store(&driver.Encoded{Data: data, Codec: driver.JSON})
 						}
-						return err
+						return m, err
 					}
 				}}
 			}(),
@@ -528,12 +608,12 @@ func TestSuite_FailsAFaultyDriver(t *testing.T) {
 			"no request arrives any more",
 			func() faulty.Driver {
 				return faulty.Driver{OnCall: func(next driver.Call) driver.Call {
-					return func(ctx context.Context, req, res any) error {
+					return func(ctx context.Context, req any) (driver.Message, error) {
 						if req.(*request).Percent == 1 {
 							<-ctx.Done()
-							return ctx.Err()
+							return nil, ctx.Err()
 						}
-						return next(ctx, req, res)
+						return next(ctx, req)
 					}
 				}}
 			}(),
@@ -543,15 +623,14 @@ func TestSuite_FailsAFaultyDriver(t *testing.T) {
 			"a request nobody takes is not kept for later",
 			"it is, by a queue in between",
 			func() faulty.Driver {
-				var first sync.Mutex // nobody else gets past it
+				first := room(1) // nobody else gets past it
 				return faulty.Driver{OnCall: func(next driver.Call) driver.Call {
-					return func(ctx context.Context, req, res any) error {
-						first.Lock()
-						defer first.Unlock()
+					return func(ctx context.Context, req any) (driver.Message, error) {
+						defer first()()
 						for {
-							err := next(ctx, req, res)
+							m, err := next(ctx, req)
 							if !errors.Is(err, driver.ErrNotSent) || ctx.Err() != nil {
-								return err
+								return m, err
 							}
 							time.Sleep(time.Millisecond)
 						}
@@ -559,6 +638,141 @@ func TestSuite_FailsAFaultyDriver(t *testing.T) {
 				}}
 			}(),
 			"a request from before there was anybody to take it was handled",
+		},
+		{
+			"a message that is given up before it leaves does not arrive",
+			"it takes no notice of its context",
+			faulty.Driver{OnSend: func(next driver.Send) driver.Send {
+				return func(ctx context.Context, v any) error { return next(context.WithoutCancel(ctx), v) }
+			}},
+			"Send was given up before anything left, and returned <nil>, which does not wrap driver.ErrNotSent",
+		},
+		{
+			"a message that is given up before it leaves does not arrive",
+			"it takes notice when it feels like it",
+			faulty.Driver{OnSend: func(next driver.Send) driver.Send {
+				return func(ctx context.Context, v any) error {
+					turn := make(chan struct{}, 1)
+					select {
+					case turn <- struct{}{}:
+						return next(context.WithoutCancel(ctx), v)
+					case <-ctx.Done():
+						return fmt.Errorf("%w: %w", driver.ErrNotSent, ctx.Err())
+					}
+				}
+			}},
+			"Send was given up before anything left, and returned <nil>, which does not wrap driver.ErrNotSent",
+		},
+		{
+			"a message that is given up before it leaves does not arrive",
+			"it sends it all the same",
+			faulty.Driver{OnSend: allTheSame},
+			"20 messages arrived that had been given up before they left",
+		},
+		{
+			"what is sent or called while a message is delivered ends with its context",
+			"a send waits for what is being delivered, whatever its context says",
+			func() faulty.Driver {
+				one := room(1)
+				return faulty.Driver{
+					OnReceive: faulty.Deliver(func(s driver.Sink, m driver.Message) {
+						defer one()()
+						s.Deliver(m)
+					}),
+					OnSend: func(next driver.Send) driver.Send {
+						return func(ctx context.Context, v any) error {
+							one()()
+							return next(ctx, v)
+						}
+					},
+				}
+			}(),
+			"Send did not return within 250ms",
+		},
+		{
+			"what is sent or called while a message is delivered ends with its context",
+			"a call does, on a driver that has a goroutine of its own deliver",
+			func() faulty.Driver {
+				one := room(1)
+				return faulty.Driver{
+					OnReceive: faulty.Deliver(func(s driver.Sink, m driver.Message) {
+						var v reading
+						_ = m.Decode(&v)
+						data, _ := driver.JSON.Marshal(&v)
+						go func() {
+							defer one()()
+							s.Deliver(driver.Encoded{Data: data, Codec: driver.JSON})
+						}()
+					}),
+					OnCall: func(next driver.Call) driver.Call {
+						return func(ctx context.Context, req any) (driver.Message, error) {
+							one()()
+							return next(ctx, req)
+						}
+					},
+				}
+			}(),
+			"what the sink sends and calls did not return within 250ms",
+		},
+		{
+			"a retained topic does not keep what is given up before it leaves",
+			"it does",
+			faulty.Driver{OnSend: allTheSame},
+			"received 1 messages, [&{Celsius:20}], not the 1 that were sent, [&{Celsius:1}]",
+		},
+		{
+			"a request that is given up before it leaves is not handled",
+			"it does not say that it was not sent",
+			faulty.Driver{OnCall: func(next driver.Call) driver.Call {
+				return func(ctx context.Context, req any) (driver.Message, error) {
+					if ctx.Err() != nil {
+						return nil, ctx.Err()
+					}
+					return next(ctx, req)
+				}
+			}},
+			"the call was given up before anything left, and returned context canceled, which does not wrap driver.ErrNotSent",
+		},
+		{
+			"a request that is given up before it leaves is not handled",
+			"it is",
+			faulty.Driver{OnCall: func(next driver.Call) driver.Call {
+				return func(ctx context.Context, req any) (driver.Message, error) {
+					m, err := next(context.WithoutCancel(ctx), req)
+					if ctx.Err() != nil {
+						return nil, driver.ErrNotSent
+					}
+					return m, err
+				}
+			}},
+			"20 requests were handled that had been given up before they left",
+		},
+		{
+			"an answer that is given up before it leaves does not arrive",
+			"it takes no notice of its context",
+			faulty.Driver{OnHandle: answers(func(ctx context.Context, answer driver.Answer, res any, err error) error {
+				return answer(context.WithoutCancel(ctx), res, err)
+			})},
+			"20 answers were given up before they left, and Answer did not say so",
+		},
+		{
+			"an answer that is given up before it leaves does not arrive",
+			"it sends it all the same",
+			faulty.Driver{OnHandle: answers(func(ctx context.Context, answer driver.Answer, res any, err error) error {
+				return cmp.Or(answer(context.WithoutCancel(ctx), res, err), ctx.Err())
+			})},
+			"20 answers arrived that had been given up before they left",
+		},
+		{
+			"an answer that is given up before it leaves does not arrive",
+			"it does not return",
+			faulty.Driver{OnHandle: answers(func(ctx context.Context, answer driver.Answer, res any, err error) error {
+				if ctx.Err() != nil {
+					time.Sleep(forever)
+				}
+				return answer(ctx, res, err)
+			})},
+			"0 of 20 answers were given up, and returned within 250ms",
 		},
 		{
 			"what was answered arrives although the driver closes",
@@ -577,10 +791,9 @@ func TestSuite_FailsAFaultyDriver(t *testing.T) {
 			"what was answered arrives although the driver closes",
 			"it handles ten requests at a time",
 			func() faulty.Driver {
-				room := make(chan struct{}, 10)
+				ten := room(10)
 				return faulty.Driver{OnHandle: faulty.Handle(func(ctx context.Context, h driver.Handler, m driver.Message, answer driver.Answer) {
-					room <- struct{}{}
-					defer func() { <-room }()
+					defer ten()()
 					h.Handle(ctx, m, answer)
 				})}
 			}(),
@@ -592,7 +805,7 @@ func TestSuite_FailsAFaultyDriver(t *testing.T) {
 			faulty.Driver{OnHandle: faulty.Handle(func(ctx context.Context, h driver.Handler, m driver.Message, answer driver.Answer) {
 				h.Handle(ctx, m, func(ctx context.Context, res any, err error) error {
 					if res.(*response).Percent > 0 {
-						<-t.Context().Done()
+						time.Sleep(forever)
 					}
 					return answer(ctx, res, err)
 				})
@@ -603,9 +816,9 @@ func TestSuite_FailsAFaultyDriver(t *testing.T) {
 			"an error from the handler is no answer",
 			"the caller is told nothing of it",
 			faulty.Driver{OnCall: func(next driver.Call) driver.Call {
-				return func(ctx context.Context, req, res any) error {
-					_ = next(ctx, req, res)
-					return nil
+				return func(ctx context.Context, req any) (driver.Message, error) {
+					m, _ := next(ctx, req)
+					return m, nil
 				}
 			}},
 			"it returned <nil>",
@@ -614,11 +827,12 @@ func TestSuite_FailsAFaultyDriver(t *testing.T) {
 			"an error from the handler is no answer",
 			"the caller is given the error itself, which is about another request",
 			faulty.Driver{OnCall: func(next driver.Call) driver.Call {
-				return func(ctx context.Context, req, res any) error {
-					if err := next(ctx, req, res); err != nil {
-						return fmt.Errorf("%w: %w", err, errAnother)
+				return func(ctx context.Context, req any) (driver.Message, error) {
+					m, err := next(ctx, req)
+					if err != nil {
+						return nil, fmt.Errorf("%w: %w", err, errAnother)
 					}
-					return nil
+					return m, nil
 				}
 			}},
 			"it returned refused: another request was not sent: another request was not sent, which",
@@ -627,10 +841,9 @@ func TestSuite_FailsAFaultyDriver(t *testing.T) {
 			"a slow handler holds up nothing else",
 			"one request is handled at a time",
 			func() faulty.Driver {
-				var one sync.Mutex
+				one := room(1)
 				return faulty.Driver{OnHandle: faulty.Handle(func(ctx context.Context, h driver.Handler, m driver.Message, answer driver.Answer) {
-					one.Lock()
-					defer one.Unlock()
+					defer one()()
 					h.Handle(ctx, m, answer)
 				})}
 			}(),
@@ -640,11 +853,11 @@ func TestSuite_FailsAFaultyDriver(t *testing.T) {
 			"a slow handler holds up nothing else",
 			"a call gets the answer to another one",
 			faulty.Driver{OnCall: func(next driver.Call) driver.Call {
-				return func(ctx context.Context, req, res any) error {
+				return func(ctx context.Context, req any) (driver.Message, error) {
 					if req.(*request).Percent == 2 {
 						req = &request{Percent: 3}
 					}
-					return next(ctx, req, res)
+					return next(ctx, req)
 				}
 			}},
 			"another call got &{Percent:6}, not &{Percent:4}",
@@ -744,6 +957,22 @@ func TestSuite_FailsAFaultyDriver(t *testing.T) {
 			`arrived under the name "{where}/temperature"`,
 		},
 		{
+			"a pattern receives the topics it matches, under their names",
+			"a broker sends a message for each subscription, and each gets them all",
+			faulty.Driver{OnReceive: func() func(driver.Receive) driver.Receive {
+				var subscriptions atomic.Int32
+				return func(next driver.Receive) driver.Receive {
+					subscriptions.Add(1)
+					return faulty.Deliver(func(s driver.Sink, m driver.Message) {
+						for range subscriptions.Load() {
+							s.Deliver(m)
+						}
+					})(next)
+				}
+			}()},
+			"received 40 messages",
+		},
+		{
 			"messages arrive in the order they were sent",
 			"nothing can be declared",
 			faulty.Driver{OnDeclare: func(*driver.Endpoint) error { return errFault }},
@@ -753,7 +982,7 @@ func TestSuite_FailsAFaultyDriver(t *testing.T) {
 			"messages arrive in the order they were sent",
 			"it does not close",
 			faulty.Driver{OnClose: func(func() error) error {
-				<-t.Context().Done()
+				time.Sleep(forever)
 				return nil
 			}},
 			"Close did not return within 250ms",
@@ -761,9 +990,9 @@ func TestSuite_FailsAFaultyDriver(t *testing.T) {
 		{
 			"messages arrive in the order they were sent",
 			"it leaves something running",
-			faulty.Driver{OnOpen: func(_ context.Context, next func(context.Context) error) error {
-				go linger(t.Context())
-				return next(t.Context())
+			faulty.Driver{OnOpen: func(ctx context.Context, next func(context.Context) error) error {
+				go linger()
+				return next(ctx)
 			}},
 			"drivertest.linger",
 		},
@@ -771,14 +1000,13 @@ func TestSuite_FailsAFaultyDriver(t *testing.T) {
 			"a driver that was never opened closes",
 			"it waits for what Open would have started",
 			faulty.Driver{OnClose: func(func() error) error {
-				<-t.Context().Done()
+				time.Sleep(forever)
 				return nil
 			}},
 			"Close did not return within 250ms",
 		},
 	} {
 		t.Run(c.check+"/"+c.fault, func(t *testing.T) {
-			t.Parallel() // most of them wait for something that does not happen
 			require.Contains(t, failure(t, correct().with(c.faulty), c.check), c.says)
 		})
 	}
@@ -833,27 +1061,21 @@ func TestSuite_Interrupt(t *testing.T) {
 
 	t.Run("a message that cannot leave has to be given up", func(t *testing.T) {
 		x := require.New(t)
-		var line sync.Mutex
+		line := room(1)
 		s := correct().with(faulty.Driver{OnSend: func(next driver.Send) driver.Send {
 			return func(ctx context.Context, v any) error {
-				line.Lock() // held for as long as the connection is lost, whatever ctx says
-				defer line.Unlock()
+				defer line()() // it is taken while the connection is lost, whatever ctx says
 				return next(ctx, v)
 			}
 		}})
-		s.Interrupt = func(t testing.TB, _, _ driver.Driver) func() {
-			line.Lock()
-			mend := sync.OnceFunc(line.Unlock)
-			t.Cleanup(mend)
-			return mend
-		}
+		s.Interrupt = func(testing.TB, driver.Driver, driver.Driver) func() { return line() }
 		x.Contains(failure(t, s, reconnected), "Send did not return within 250ms")
 	})
 	t.Run("a broker that is started again is not the driver's", func(t *testing.T) {
 		x := require.New(t)
 		s := correct()
 		interrupt := s.Interrupt
-		broker := func() { go linger(t.Context()) }
+		broker := func() { go linger() }
 		s.Interrupt = func(t testing.TB, a, b driver.Driver) func() {
 			broker()
 			mend := interrupt(t, a, b)
@@ -867,7 +1089,7 @@ func TestSuite_Interrupt(t *testing.T) {
 		// What the driver itself starts to reconnect still is.
 		s = correct().with(faulty.Driver{OnSend: func(next driver.Send) driver.Send {
 			return func(ctx context.Context, v any) error {
-				go linger(t.Context())
+				go linger()
 				return next(ctx, v)
 			}
 		}})
@@ -980,11 +1202,11 @@ func TestSuite_Interrupt(t *testing.T) {
 	late := func(err error) suite {
 		var q queue
 		s := correct().with(faulty.Driver{OnCall: func(next driver.Call) driver.Call {
-			return func(ctx context.Context, req, res any) error {
-				if q.hold(func() { _ = next(t.Context(), req, new(response)) }) {
-					return err
+			return func(ctx context.Context, req any) (driver.Message, error) {
+				if q.hold(func() { _, _ = next(context.Background(), req) }) {
+					return nil, err
 				}
-				return next(ctx, req, res)
+				return next(ctx, req)
 			}
 		}})
 		s.Interrupt = q.interrupt
@@ -1016,7 +1238,7 @@ func TestSuite_Interrupt(t *testing.T) {
 				require.NoError(t, err)
 				again := observed{driver.Encoded{Data: data, Codec: driver.JSON}, make(chan struct{})}
 				lost := func(context.Context, any, error) error { return nil }
-				go handler.Handle(t.Context(), again, lost)
+				go handler.Handle(context.Background(), again, lost)
 				<-again.decoded
 			}
 		}
@@ -1032,12 +1254,12 @@ func TestSuite_Interrupt(t *testing.T) {
 	t.Run("one that is being handled has been sent", func(t *testing.T) {
 		var lost atomic.Bool
 		s := correct().with(faulty.Driver{OnCall: func(next driver.Call) driver.Call {
-			return func(ctx context.Context, req, res any) error {
-				err := next(ctx, req, res)
+			return func(ctx context.Context, req any) (driver.Message, error) {
+				m, err := next(ctx, req)
 				if lost.Load() && req.(*request).Percent == 1 {
-					return driver.ErrNotSent
+					return nil, driver.ErrNotSent
 				}
-				return err
+				return m, err
 			}
 		}})
 		s.Interrupt = func(testing.TB, driver.Driver, driver.Driver) func() {
@@ -1113,9 +1335,9 @@ func TestSuite_Interrupt(t *testing.T) {
 			}}
 		}), starts))
 
-		waits := func(down *atomic.Bool) {
-			for down.Load() && t.Context().Err() == nil {
-				time.Sleep(time.Millisecond)
+		waits := func(down *atomic.Bool) { // for the connection, which nobody mends any more
+			if down.Load() {
+				time.Sleep(forever)
 			}
 		}
 		x.Contains(failure(t, apart(func(down *atomic.Bool) faulty.Driver {
@@ -1153,7 +1375,7 @@ func TestSuite_NeverOpened(t *testing.T) {
 				},
 				OnClose: func(next func() error) error {
 					if declared.Load() {
-						<-t.Context().Done()
+						time.Sleep(forever)
 					}
 					return next()
 				},
@@ -1215,13 +1437,9 @@ func TestSuite_WithoutAnEndpoint(t *testing.T) {
 		passes(t, s, "a driver that was never opened closes")
 	})
 	t.Run("the default time to settle is long enough to matter", func(t *testing.T) {
-		x := require.New(t)
 		s := correct()
 		s.Settle = 0
-
-		began := time.Now()
-		passes(t, s, "a late subscriber hears nothing old")
-		x.GreaterOrEqual(time.Since(began), 200*time.Millisecond)
+		require.GreaterOrEqual(t, try(t, s, "a late subscriber hears nothing old").took, 200*time.Millisecond)
 	})
 }
 

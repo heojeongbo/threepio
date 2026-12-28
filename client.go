@@ -48,8 +48,10 @@ func NewClient[Req, Res any](n *Node, p Procedure[Req, Res], timeout time.Durati
 //     cause of ctx. If that is the error of another request, it still is this one
 //     that was sent.
 //   - [ErrRefused]: the other side answered with an error.
-//   - Any other: the transport failed, and as far as the program can tell the
-//     request may have been acted on.
+//   - Any other: the transport failed, or the answer to it cannot be decoded. As far
+//     as the program can tell the request may have been acted on.
+//
+// It is never two of these, whatever else is in it.
 //
 // Nothing is ever sent twice on the program's behalf, nor kept until there is
 // somebody to take it.
@@ -63,14 +65,30 @@ func (c *Client[Req, Res]) Call(ctx context.Context, req *Req) (*Res, error) {
 	ctx, expire := context.WithTimeout(ctx, c.timeout)
 	defer expire()
 
+	answer, err := c.call(ctx, req)
+	if err != nil {
+		return nil, c.wrap(c.n.became(ctx, err))
+	}
 	res := new(Res)
-	err := c.call(ctx, req, res)
+	if err := answer.Decode(res); err != nil {
+		return nil, c.wrap(outcome{fmt.Errorf("decode the answer: %w", err), nil})
+	}
+	return res, nil
+}
+
+// became returns the error of a request as the one thing it says of that. A driver that
+// says that it was refused, and that it was not sent, is believed the first, which does not
+// invite to ask again. That no answer came counts only by itself: beside one of these it is
+// about another request.
+func (n *Node) became(ctx context.Context, err error) error {
 	switch {
-	case err == nil:
-		return res, nil
-	case ctx.Err() != nil && errors.Is(err, ctx.Err()) && !errors.Is(err, ErrNotSent):
-		return nil, c.wrap(fmt.Errorf("%w: %w", ErrNoAnswer, reason{context.Cause(ctx)}))
-	default:
-		return nil, c.wrap(c.n.because(err))
+	case errors.Is(err, ErrRefused):
+		return outcome{n.because(err), ErrRefused}
+	case errors.Is(err, ErrNotSent):
+		return outcome{n.because(err), ErrNotSent}
+	case ctx.Err() != nil && errors.Is(err, ctx.Err()):
+		return outcome{fmt.Errorf("%w: %w", ErrNoAnswer, context.Cause(ctx)), ErrNoAnswer}
+	default: // nobody knows, or a layer has given up on it and says so
+		return n.because(err)
 	}
 }

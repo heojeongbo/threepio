@@ -32,7 +32,7 @@ func (w *wire) DeclareSubscriber(driver.Endpoint, driver.Reading) (driver.Receiv
 }
 
 func (*wire) DeclareCaller(driver.Endpoint) (driver.Call, error) {
-	return func(context.Context, any, any) error { return nil }, nil
+	return func(context.Context, any) (driver.Message, error) { return nothing{}, nil }, nil
 }
 
 type nothing struct{}
