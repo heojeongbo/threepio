@@ -1,0 +1,65 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 520 280" width="520" height="280" role="img" aria-labelledby="title desc" fill="none" stroke-linecap="round" stroke-linejoin="round">
+  <title id="title">threepio</title>
+  <desc id="desc">A small plug with a face stands on its three pins and waves. It has a cable for a tail. The speech bubble on its left holds a wave, the one on its right a row of blocks.</desc>
+
+  <!-- what one side says -->
+  <g stroke="#8a93a3" stroke-width="5">
+    <path d="M44 52h92a16 16 0 0 1 16 16v44a16 16 0 0 1-16 16h-6l12 24-36-24H44a16 16 0 0 1-16-16V68a16 16 0 0 1 16-16z"/>
+    <path stroke="#e2725b" d="M52 90c7-22 15-22 22 0s15 22 22 0 15-22 22 0c2 6 5 10 8 12"/>
+  </g>
+
+  <!-- and the other -->
+  <g stroke="#8a93a3" stroke-width="5">
+    <path d="M384 52h92a16 16 0 0 1 16 16v44a16 16 0 0 1-16 16h-62l-36 24 12-24h-6a16 16 0 0 1-16-16V68a16 16 0 0 1 16-16z"/>
+  </g>
+  <g fill="#5b8def">
+    <rect x="386" y="74" width="16" height="32" rx="4"/>
+    <rect x="411" y="90" width="16" height="16" rx="4"/>
+    <rect x="436" y="74" width="16" height="32" rx="4"/>
+    <rect x="461" y="90" width="16" height="16" rx="4"/>
+  </g>
+
+  <!-- the cable -->
+  <path stroke="#8a93a3" stroke-width="9" d="M260 62C260 20 300 14 304 36s-30 26-34 4S286 4 330 14"/>
+
+  <!-- three pins to stand on -->
+  <g fill="#c3cad6" stroke="#2f3a4d" stroke-width="5">
+    <rect x="212" y="194" width="20" height="50" rx="6"/>
+    <rect x="288" y="194" width="20" height="50" rx="6"/>
+    <rect x="250" y="194" width="20" height="58" rx="10"/>
+  </g>
+
+  <!-- arms: one waves -->
+  <g stroke="#2f3a4d" stroke-width="16">
+    <path d="M196 150c-14 4-20 14-20 26"/>
+    <path d="M324 146c16-2 24-12 28-26"/>
+  </g>
+  <g stroke="#4fb8a6" stroke-width="7">
+    <path d="M196 150c-14 4-20 14-20 26"/>
+    <path d="M324 146c16-2 24-12 28-26"/>
+  </g>
+
+  <!-- the body -->
+  <path fill="#4fb8a6" stroke="#2f3a4d" stroke-width="5" d="M240 62h40a10 10 0 0 1 10 10v8c26 6 42 26 42 52v44a28 28 0 0 1-28 28h-88a28 28 0 0 1-28-28v-44c0-26 16-46 42-52v-8a10 10 0 0 1 10-10z"/>
+  <path stroke="#2f3a4d" stroke-width="5" d="M236 80h48"/>
+  <path stroke="#8fdccd" stroke-width="7" d="M204 134c1-14 8-25 20-31"/>
+
+  <!-- the face -->
+  <g fill="#fff" stroke="#2f3a4d" stroke-width="5">
+    <circle cx="236" cy="136" r="17"/>
+    <circle cx="284" cy="136" r="17"/>
+  </g>
+  <g fill="#2f3a4d">
+    <circle cx="240" cy="137" r="8"/>
+    <circle cx="288" cy="137" r="8"/>
+  </g>
+  <g fill="#fff">
+    <circle cx="243" cy="133" r="3"/>
+    <circle cx="291" cy="133" r="3"/>
+  </g>
+  <path stroke="#2f3a4d" stroke-width="5" d="M248 168c6 9 18 9 24 0"/>
+  <g fill="#f29a8b">
+    <ellipse cx="214" cy="164" rx="9" ry="5"/>
+    <ellipse cx="306" cy="164" rx="9" ry="5"/>
+  </g>
+</svg>

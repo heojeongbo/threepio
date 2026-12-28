@@ -1,0 +1,1255 @@
+package drivertest
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"runtime"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/heojeongbo/threepio/driver"
+	"github.com/heojeongbo/threepio/internal/faulty"
+	"github.com/heojeongbo/threepio/memory"
+)
+
+type reading struct{ Celsius int }
+
+type request struct{ Percent int }
+
+type response struct{ Percent int }
+
+type suite = Suite[reading, request, response]
+
+// correct describes a driver that passes every check.
+func correct() suite {
+	return suite{
+		Pair: func(testing.TB) (a, b driver.Driver) {
+			n := memory.NewNetwork(driver.JSON)
+			return n.Driver(), n.Driver()
+		},
+		Topic:    driver.Endpoint{Name: "/greenhouse/temperature"},
+		Retained: driver.Endpoint{Name: "/greenhouse/door", Retained: true},
+		Pattern:  driver.Endpoint{Name: "/{where}/temperature"},
+		Message:  func(i int) *reading { return &reading{Celsius: i} },
+		Service:  driver.Endpoint{Name: "/greenhouse/valve/set"},
+		Request:  func(i int) *request { return &request{Percent: i} },
+		Response: func(req *request) *response { return &response{Percent: req.Percent * 2} },
+		Settle:   5 * time.Millisecond,
+	}
+}
+
+// line is the connection of the two programs of a suite. While it is cut, sending
+// and calling fail, except on a retained topic, whose last message it keeps for
+// later.
+type line struct {
+	mu   sync.Mutex
+	down bool
+	kept map[string]func()
+}
+
+func (l *line) cut() (mend func()) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.down, l.kept = true, map[string]func(){}
+	return func() {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		for _, send := range l.kept {
+			send()
+		}
+		l.down = false
+	}
+}
+
+// onLine is a driver that reaches the others over a line.
+type onLine struct {
+	driver.Driver
+	line *line
+}
+
+func (d onLine) Next() driver.Driver { return d.Driver }
+
+func (d onLine) DeclarePublisher(ep driver.Endpoint) (driver.Send, error) {
+	next, err := driver.DeclarePublisher(d.Driver, ep)
+	return func(ctx context.Context, v any) error {
+		d.line.mu.Lock()
+		defer d.line.mu.Unlock()
+		switch {
+		case !d.line.down:
+			return next(ctx, v)
+		case ep.Retained:
+			m := *v.(*reading)
+			d.line.kept[ep.Name] = func() { _ = next(context.Background(), &m) }
+			return nil
+		default:
+			return driver.ErrNotSent
+		}
+	}, err
+}
+
+func (d onLine) DeclareCaller(ep driver.Endpoint) (driver.Call, error) {
+	next, err := driver.DeclareCaller(d.Driver, ep)
+	return func(ctx context.Context, req, res any) error {
+		d.line.mu.Lock()
+		down := d.line.down
+		d.line.mu.Unlock()
+		if down {
+			return driver.ErrNotSent
+		}
+		return next(ctx, req, res)
+	}, err
+}
+
+// overLines returns s, with a line for each pair of programs, which connected is
+// given first.
+func (s Suite[M, Req, Res]) overLines(connected func(l *line)) Suite[M, Req, Res] {
+	pair := s.Pair
+	s.Pair = func(t testing.TB) (driver.Driver, driver.Driver) {
+		l := &line{}
+		connected(l)
+		a, b := pair(t)
+		return onLine{a, l}, onLine{b, l}
+	}
+	return s
+}
+
+// interrupted returns s with a connection that can be lost.
+func interrupted(s suite) suite {
+	var latest *line
+	s.Interrupt = func(testing.TB, driver.Driver, driver.Driver) func() { return latest.cut() }
+	return s.overLines(func(l *line) { latest = l })
+}
+
+// queue is what a driver holds back while there is no connection, which it must
+// not.
+type queue struct {
+	mu   sync.Mutex
+	down bool
+	held []func()
+}
+
+// hold keeps send for when the connection is back, if there is none.
+func (q *queue) hold(send func()) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if q.down {
+		q.held = append(q.held, send)
+	}
+	return q.down
+}
+
+// interrupt is for [Suite.Interrupt].
+func (q *queue) interrupt(testing.TB, driver.Driver, driver.Driver) (mend func()) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.down = true
+	return func() {
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		for _, send := range q.held {
+			send()
+		}
+		q.down = false
+	}
+}
+
+// with returns s, with both of its programs on a driver that has the fault.
+func (s Suite[M, Req, Res]) with(fault faulty.Driver) Suite[M, Req, Res] {
+	pair := s.Pair
+	s.Pair = func(t testing.TB) (driver.Driver, driver.Driver) {
+		a, b := pair(t)
+		return fault.On(a), fault.On(b)
+	}
+	return s
+}
+
+type renamed struct {
+	driver.Message
+	name string
+}
+
+func (m renamed) Name() string { return m.name }
+
+// observed is a message that tells when it has been decoded.
+type observed struct {
+	driver.Message
+	decoded chan struct{}
+}
+
+func (m observed) Decode(v any) error {
+	defer close(m.decoded)
+	return m.Message.Decode(v)
+}
+
+// spy is a testing.TB that is told of a failure and does not fail.
+type spy struct {
+	testing.TB
+	failure string
+	skipped bool
+}
+
+func (s *spy) Helper() {}
+
+func (s *spy) Fatalf(format string, args ...any) {
+	if s.failure == "" {
+		s.failure = fmt.Sprintf(format, args...)
+	}
+	runtime.Goexit()
+}
+
+func (s *spy) Skipf(string, ...any) {
+	s.skipped = true
+	runtime.Goexit()
+}
+
+func passes[M, Req, Res any](t *testing.T, s Suite[M, Req, Res], check string) {
+	t.Helper()
+	spy := try(t, s, check)
+	require.False(t, spy.skipped, "it is skipped")
+	require.Empty(t, spy.failure)
+}
+
+func skips(t *testing.T, s suite, check string) {
+	t.Helper()
+	require.True(t, try(t, s, check).skipped, "there is no saying")
+}
+
+// failure returns what the check says against s. What is not going to happen is
+// not waited for as long as it may take where it is.
+func failure[M, Req, Res any](t *testing.T, s Suite[M, Req, Res], check string) string {
+	t.Helper()
+	s.Patience = 250 * time.Millisecond
+	return try(t, s, check).failure
+}
+
+// try runs the check of that name, and returns what came of it.
+func try[M, Req, Res any](t *testing.T, s Suite[M, Req, Res], name string) *spy {
+	t.Helper()
+	for _, c := range s.checks() {
+		if c.name != name {
+			continue
+		}
+		spy := &spy{TB: t}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			s.try(spy, c)
+		}()
+		<-done
+		return spy
+	}
+	require.FailNow(t, "there is no such check", name)
+	return nil
+}
+
+func celsius(v any) int { return v.(*reading).Celsius }
+
+func linger(ctx context.Context) { <-ctx.Done() }
+
+func TestSuite_PassesACorrectDriver(t *testing.T) {
+	interrupted(correct()).Run(t)
+}
+
+// A transport with connections may have none yet when Open returns.
+func TestSuite_PassesADriverThatConnectsLater(t *testing.T) {
+	correct().overLines(func(l *line) { time.AfterFunc(3*time.Millisecond, l.cut()) }).Run(t)
+}
+
+func TestSuite_FailsAFaultyDriver(t *testing.T) {
+	errFault := errors.New("fault")
+	mute := faulty.Driver{OnSend: func(driver.Send) driver.Send {
+		return func(context.Context, any) error { return errFault }
+	}}
+
+	for _, c := range []struct {
+		check  string
+		fault  string
+		faulty faulty.Driver
+		says   string
+	}{
+		{
+			"messages arrive in the order they were sent",
+			"nothing can be sent",
+			mute,
+			"nothing could be sent within 250ms: fault",
+		},
+		{
+			"a late subscriber to a retained topic hears the last message",
+			"nothing can be sent",
+			mute,
+			"send: fault",
+		},
+		{
+			"messages arrive in the order they were sent",
+			"a message is lost",
+			faulty.Driver{OnSend: func(next driver.Send) driver.Send {
+				return func(ctx context.Context, v any) error {
+					if celsius(v) == 3 {
+						return nil
+					}
+					return next(ctx, v)
+				}
+			}},
+			"received 19 messages",
+		},
+		{
+			"messages arrive in the order they were sent",
+			"a message cannot be decoded",
+			faulty.Driver{OnReceive: faulty.Deliver(func(s driver.Sink, m driver.Message) {
+				var v reading
+				if _ = m.Decode(&v); v.Celsius == 3 {
+					m = driver.Encoded{Data: []byte("{"), Codec: driver.JSON}
+				}
+				s.Deliver(m)
+			})},
+			"what was reported last: decode a message: unexpected end of JSON input",
+		},
+		{
+			"a message is the sender's again when Send returns",
+			"what is sent is what the sender made of it later",
+			faulty.Driver{OnSend: func(next driver.Send) driver.Send {
+				return func(ctx context.Context, v any) error {
+					if celsius(v) == 0 {
+						return next(ctx, v)
+					}
+					return next(ctx, &reading{Celsius: 2})
+				}
+			}},
+			"[&{Celsius:2}], not the 1 that were sent, [&{Celsius:1}]",
+		},
+		{
+			"every subscription of a topic receives it",
+			"only the first one does",
+			func() faulty.Driver {
+				var n atomic.Int32
+				return faulty.Driver{OnReceive: func(next driver.Receive) driver.Receive {
+					if n.Add(1) == 1 {
+						return next
+					}
+					return func(driver.Sink) (func() error, error) { return func() error { return nil }, nil }
+				}}
+			}(),
+			"no message arrived within 250ms",
+		},
+		{
+			"every subscription of a topic receives it",
+			"the transport loses the topic and says so",
+			faulty.Driver{OnReceive: faulty.Deliver(func(s driver.Sink, _ driver.Message) { s.Fail(errFault) })},
+			"no message arrived within 250ms; what was reported last: fault",
+		},
+		{
+			"a subscription receives its own topic only",
+			"it receives whatever arrives",
+			faulty.Driver{OnDeclare: func(ep *driver.Endpoint) error {
+				ep.Name = "/greenhouse/temperature"
+				return nil
+			}},
+			"received 2 messages, [&{Celsius:1} &{Celsius:2}], not the 1 that were sent",
+		},
+		{
+			"subscriptions start and stop all at once",
+			"one waits for another to stop",
+			func() faulty.Driver {
+				var one sync.Mutex
+				return faulty.Driver{OnReceive: func(next driver.Receive) driver.Receive {
+					return func(s driver.Sink) (func() error, error) {
+						if !one.TryLock() {
+							<-t.Context().Done()
+						}
+						return next(s)
+					}
+				}}
+			}(),
+			"one of several subscriptions did not return within 250ms",
+		},
+		{
+			"a sink is called by one goroutine at a time",
+			"every message is delivered on its own goroutine",
+			faulty.Driver{OnReceive: faulty.Deliver(func(s driver.Sink, m driver.Message) {
+				var v reading
+				_ = m.Decode(&v) // which it cannot leave for later
+				data, _ := driver.JSON.Marshal(&v)
+				go s.Deliver(driver.Encoded{Data: data, Codec: driver.JSON})
+			})},
+			"while another call of it was running",
+		},
+		{
+			"nothing arrives once stop has returned, or is still arriving",
+			"stop stops nothing",
+			faulty.Driver{OnReceive: func(next driver.Receive) driver.Receive {
+				return func(s driver.Sink) (func() error, error) {
+					_, err := next(s)
+					return func() error { return nil }, err
+				}
+			}},
+			"called after stop had returned",
+		},
+		{
+			"nothing arrives once stop has returned, or is still arriving",
+			"stop does not wait for a message being delivered",
+			faulty.Driver{OnReceive: func(next driver.Receive) driver.Receive {
+				return func(s driver.Sink) (func() error, error) {
+					stop, err := next(s)
+					return func() error {
+						go func() { _ = stop() }()
+						return nil
+					}, err
+				}
+			}},
+			"or was still at it",
+		},
+		{
+			"a late subscriber hears nothing old",
+			"it is sent an old message",
+			faulty.Driver{OnReceive: func(next driver.Receive) driver.Receive {
+				return func(s driver.Sink) (func() error, error) {
+					s.Deliver(driver.Encoded{Data: []byte(`{"Celsius":1}`), Codec: driver.JSON})
+					return next(s)
+				}
+			}},
+			"received 1 messages from before it subscribed",
+		},
+		{
+			"the last message arrives however seldom the reader looks",
+			"the last message is left out",
+			faulty.Driver{OnSend: func(next driver.Send) driver.Send {
+				return func(ctx context.Context, v any) error {
+					if celsius(v) == messages {
+						return nil
+					}
+					return next(ctx, v)
+				}
+			}},
+			"the subscriber has &{Celsius:19}, not &{Celsius:20}, which was sent last",
+		},
+		{
+			"the last message arrives however seldom the reader looks",
+			"nothing but the first one arrives",
+			faulty.Driver{OnSend: func(next driver.Send) driver.Send {
+				return func(ctx context.Context, v any) error {
+					if celsius(v) > 0 {
+						return nil
+					}
+					return next(ctx, v)
+				}
+			}},
+			"the subscriber has <nil>, not &{Celsius:20}, which was sent last",
+		},
+		{
+			"what Send has taken arrives although the driver closes",
+			"it closes before it has sent it",
+			faulty.Driver{OnSend: func(next driver.Send) driver.Send {
+				return func(ctx context.Context, v any) error {
+					if celsius(v) > 0 {
+						return nil // it says so too early, and never gets to it
+					}
+					return next(ctx, v)
+				}
+			}},
+			"received 0 messages",
+		},
+		{
+			"every call gets the answer to its own request",
+			"every call gets the same answer",
+			faulty.Driver{OnCall: func(next driver.Call) driver.Call {
+				return func(ctx context.Context, _, res any) error { return next(ctx, &request{Percent: 1}, res) }
+			}},
+			"call 1 got &{Percent:2}, not &{Percent:4}",
+		},
+		{
+			"every call gets the answer to its own request",
+			"no call is answered",
+			faulty.Driver{OnHandle: faulty.Handle(func(ctx context.Context, _ driver.Handler, _ driver.Message, answer driver.Answer) {
+				_ = answer(ctx, nil, errFault)
+			})},
+			"no call was answered within 250ms: refused: fault",
+		},
+		{
+			"every call gets the answer to its own request",
+			"the transport does not serve and says so",
+			faulty.Driver{OnHandle: func(next driver.Handler) driver.Handler {
+				next.Fail(errFault)
+				return faulty.Handle(func(ctx context.Context, _ driver.Handler, _ driver.Message, answer driver.Answer) {
+					_ = answer(ctx, nil, errFault)
+				})(next)
+			}},
+			"no call was answered within 250ms: refused: fault; what was reported last: fault",
+		},
+		{
+			"every call gets the answer to its own request",
+			"the answers do not get out",
+			faulty.Driver{OnHandle: faulty.Handle(func(ctx context.Context, h driver.Handler, m driver.Message, _ driver.Answer) {
+				h.Handle(ctx, m, func(context.Context, any, error) error { return errFault })
+			})},
+			"no call was answered within 250ms: context deadline exceeded; what was reported last: answer: fault",
+		},
+		{
+			"every call gets the answer to its own request",
+			"a request cannot be decoded",
+			faulty.Driver{OnHandle: faulty.Handle(func(ctx context.Context, h driver.Handler, _ driver.Message, answer driver.Answer) {
+				h.Handle(ctx, driver.Encoded{Data: []byte("{"), Codec: driver.JSON}, answer)
+			})},
+			"no call was answered within 250ms: refused: unexpected end of JSON input",
+		},
+		{
+			"a call nobody answers ends",
+			"it says it was answered",
+			faulty.Driver{OnCall: func(driver.Call) driver.Call {
+				return func(context.Context, any, any) error { return nil }
+			}},
+			"it returned <nil>",
+		},
+		{
+			"a call nobody answers ends",
+			"it takes no notice of its context",
+			faulty.Driver{OnCall: func(driver.Call) driver.Call {
+				return func(context.Context, any, any) error {
+					<-t.Context().Done()
+					return nil
+				}
+			}},
+			"the call did not return within 250ms",
+		},
+		{
+			"a call that is given up returns, and does not say it was not sent",
+			"it says it was not sent",
+			faulty.Driver{OnCall: func(next driver.Call) driver.Call {
+				return func(ctx context.Context, req, res any) error {
+					err := next(ctx, req, res)
+					if err != nil {
+						return fmt.Errorf("%w: %w", driver.ErrNotSent, err)
+					}
+					return nil
+				}
+			}},
+			"it returned not sent: context canceled",
+		},
+		{
+			"a call that is given up returns, and does not say it was not sent",
+			"its answer goes to the next call",
+			func() faulty.Driver {
+				var unread atomic.Pointer[response]
+				return faulty.Driver{OnCall: func(next driver.Call) driver.Call {
+					return func(ctx context.Context, req, res any) error {
+						if old := unread.Swap(nil); old != nil {
+							*res.(*response) = *old
+							return nil
+						}
+						err := next(ctx, req, res)
+						if err != nil {
+							unread.Store(&response{Percent: req.(*request).Percent * 2})
+						}
+						return err
+					}
+				}}
+			}(),
+			"another call got &{Percent:2}, not &{Percent:4}",
+		},
+		{
+			"a call that is given up returns, and does not say it was not sent",
+			"no request arrives any more",
+			func() faulty.Driver {
+				return faulty.Driver{OnCall: func(next driver.Call) driver.Call {
+					return func(ctx context.Context, req, res any) error {
+						if req.(*request).Percent == 1 {
+							<-ctx.Done()
+							return ctx.Err()
+						}
+						return next(ctx, req, res)
+					}
+				}}
+			}(),
+			"the request did not reach the handler within 250ms",
+		},
+		{
+			"a request nobody takes is not kept for later",
+			"it is, by a queue in between",
+			func() faulty.Driver {
+				var first sync.Mutex // nobody else gets past it
+				return faulty.Driver{OnCall: func(next driver.Call) driver.Call {
+					return func(ctx context.Context, req, res any) error {
+						first.Lock()
+						defer first.Unlock()
+						for {
+							err := next(ctx, req, res)
+							if !errors.Is(err, driver.ErrNotSent) || ctx.Err() != nil {
+								return err
+							}
+							time.Sleep(time.Millisecond)
+						}
+					}
+				}}
+			}(),
+			"a request from before there was anybody to take it was handled",
+		},
+		{
+			"what was answered arrives although the driver closes",
+			"it closes before it has sent its answers",
+			faulty.Driver{OnHandle: faulty.Handle(func(ctx context.Context, h driver.Handler, m driver.Message, answer driver.Answer) {
+				h.Handle(ctx, m, func(ctx context.Context, res any, err error) error {
+					if res.(*response).Percent > 0 {
+						return nil // it says so too early, and never gets to it
+					}
+					return answer(ctx, res, err)
+				})
+			})},
+			"a call that was answered before the driver closed: context deadline exceeded",
+		},
+		{
+			"what was answered arrives although the driver closes",
+			"it handles ten requests at a time",
+			func() faulty.Driver {
+				room := make(chan struct{}, 10)
+				return faulty.Driver{OnHandle: faulty.Handle(func(ctx context.Context, h driver.Handler, m driver.Message, answer driver.Answer) {
+					room <- struct{}{}
+					defer func() { <-room }()
+					h.Handle(ctx, m, answer)
+				})}
+			}(),
+			"10 of 20 requests reached the handler within 250ms",
+		},
+		{
+			"what was answered arrives although the driver closes",
+			"it does not take the answers",
+			faulty.Driver{OnHandle: faulty.Handle(func(ctx context.Context, h driver.Handler, m driver.Message, answer driver.Answer) {
+				h.Handle(ctx, m, func(ctx context.Context, res any, err error) error {
+					if res.(*response).Percent > 0 {
+						<-t.Context().Done()
+					}
+					return answer(ctx, res, err)
+				})
+			})},
+			"20 answers were not taken within 250ms",
+		},
+		{
+			"an error from the handler is no answer",
+			"the caller is told nothing of it",
+			faulty.Driver{OnCall: func(next driver.Call) driver.Call {
+				return func(ctx context.Context, req, res any) error {
+					_ = next(ctx, req, res)
+					return nil
+				}
+			}},
+			"it returned <nil>",
+		},
+		{
+			"a slow handler holds up nothing else",
+			"one request is handled at a time",
+			func() faulty.Driver {
+				var one sync.Mutex
+				return faulty.Driver{OnHandle: faulty.Handle(func(ctx context.Context, h driver.Handler, m driver.Message, answer driver.Answer) {
+					one.Lock()
+					defer one.Unlock()
+					h.Handle(ctx, m, answer)
+				})}
+			}(),
+			"another call: context deadline exceeded",
+		},
+		{
+			"a slow handler holds up nothing else",
+			"a call gets the answer to another one",
+			faulty.Driver{OnCall: func(next driver.Call) driver.Call {
+				return func(ctx context.Context, req, res any) error {
+					if req.(*request).Percent == 2 {
+						req = &request{Percent: 3}
+					}
+					return next(ctx, req, res)
+				}
+			}},
+			"another call got &{Percent:6}, not &{Percent:4}",
+		},
+		{
+			"a slow handler holds up nothing else",
+			"nothing is received while the handler runs",
+			func() faulty.Driver {
+				var busy atomic.Int32
+				return faulty.Driver{
+					OnHandle: faulty.Handle(func(ctx context.Context, h driver.Handler, m driver.Message, answer driver.Answer) {
+						busy.Add(1)
+						defer busy.Add(-1)
+						h.Handle(ctx, m, answer)
+					}),
+					OnReceive: faulty.Deliver(func(s driver.Sink, m driver.Message) {
+						if busy.Load() == 0 {
+							s.Deliver(m)
+						}
+					}),
+				}
+			}(),
+			"no message arrived within 250ms",
+		},
+		{
+			"a late subscriber to a retained topic hears the last message",
+			"the topic is quietly taken for one that is not retained",
+			faulty.Driver{OnDeclare: func(ep *driver.Endpoint) error {
+				ep.Retained = false
+				return nil
+			}},
+			"a late subscriber has <nil>, not &{Celsius:20}, which was sent before it subscribed",
+		},
+		{
+			"a late subscriber to a retained topic hears the last message",
+			"only the first time",
+			func() faulty.Driver {
+				var n atomic.Int32
+				return faulty.Driver{OnReceive: func(next driver.Receive) driver.Receive {
+					return func(s driver.Sink) (func() error, error) {
+						if n.Add(1) > 1 {
+							return func() error { return nil }, nil
+						}
+						return next(s)
+					}
+				}}
+			}(),
+			"received 0 messages",
+		},
+		{
+			"a late subscriber to a retained topic hears the last message",
+			"only if nobody else is subscribed",
+			func() faulty.Driver {
+				var n atomic.Int32
+				return faulty.Driver{OnReceive: func(next driver.Receive) driver.Receive {
+					return func(s driver.Sink) (func() error, error) {
+						if n.Add(1) > 1 {
+							return func() error { n.Add(-1); return nil }, nil
+						}
+						stop, err := next(s)
+						return func() error { n.Add(-1); return stop() }, err
+					}
+				}}
+			}(),
+			"received 0 messages",
+		},
+		{
+			"a late subscriber to a retained topic hears the last message",
+			"an older one comes with it",
+			faulty.Driver{OnReceive: func(next driver.Receive) driver.Receive {
+				return func(s driver.Sink) (func() error, error) {
+					s.Deliver(driver.Encoded{Data: []byte(`{"Celsius":19}`), Codec: driver.JSON})
+					return next(s)
+				}
+			}},
+			"received 2 messages",
+		},
+		{
+			"a retained topic keeps a message with nothing set",
+			"the broker takes no bytes for a wish to forget the topic",
+			faulty.Driver{OnSend: func(next driver.Send) driver.Send {
+				return func(ctx context.Context, v any) error {
+					if celsius(v) == 0 {
+						return nil
+					}
+					return next(ctx, v)
+				}
+			}},
+			"a late subscriber has &{Celsius:1}, not &{Celsius:0}, which was sent before it subscribed",
+		},
+		{
+			"a pattern receives the topics it matches, under their names",
+			"a message arrives under the name of the pattern",
+			faulty.Driver{OnReceive: faulty.Deliver(func(s driver.Sink, m driver.Message) {
+				s.Deliver(renamed{m, "/{where}/temperature"})
+			})},
+			`arrived under the name "/{where}/temperature"`,
+		},
+		{
+			"messages arrive in the order they were sent",
+			"nothing can be declared",
+			faulty.Driver{OnDeclare: func(*driver.Endpoint) error { return errFault }},
+			"declare a publisher: fault",
+		},
+		{
+			"messages arrive in the order they were sent",
+			"it does not close",
+			faulty.Driver{OnClose: func(func() error) error {
+				<-t.Context().Done()
+				return nil
+			}},
+			"Close did not return within 250ms",
+		},
+		{
+			"messages arrive in the order they were sent",
+			"it leaves something running",
+			faulty.Driver{OnOpen: func(_ context.Context, next func(context.Context) error) error {
+				go linger(t.Context())
+				return next(t.Context())
+			}},
+			"drivertest.linger",
+		},
+		{
+			"a driver that was never opened closes",
+			"it waits for what Open would have started",
+			faulty.Driver{OnClose: func(func() error) error {
+				<-t.Context().Done()
+				return nil
+			}},
+			"Close did not return within 250ms",
+		},
+	} {
+		t.Run(c.check+"/"+c.fault, func(t *testing.T) {
+			t.Parallel() // most of them wait for something that does not happen
+			require.Contains(t, failure(t, correct().with(c.faulty), c.check), c.says)
+		})
+	}
+}
+
+func TestSuite_Interrupt(t *testing.T) {
+	const (
+		reconnected = "a lost connection ends no subscription and delays no message"
+		once        = "a request is handled once at most, and never late, whatever becomes of the connection"
+	)
+	t.Run("what goes over another connection is not late", func(t *testing.T) {
+		s := correct()
+		s.Interrupt = func(testing.TB, driver.Driver, driver.Driver) func() { return func() {} }
+		passes(t, s, reconnected)
+		passes(t, s, once)
+	})
+	t.Run("a subscription has to outlive it", func(t *testing.T) {
+		x := require.New(t)
+		skips(t, correct(), reconnected)
+		passes(t, interrupted(correct()), reconnected)
+
+		// The sender takes a while to be connected again, and says so.
+		var refusing atomic.Int32
+		s := correct().with(faulty.Driver{OnSend: func(next driver.Send) driver.Send {
+			return func(ctx context.Context, v any) error {
+				if refusing.Add(-1) >= 0 {
+					return driver.ErrNotSent
+				}
+				return next(ctx, v)
+			}
+		}})
+		s.Interrupt = func(testing.TB, driver.Driver, driver.Driver) func() {
+			refusing.Store(2*messages + 3)
+			return func() {}
+		}
+		passes(t, s, reconnected)
+
+		// The other side has forgotten who was subscribed.
+		s = correct()
+		var forgotten atomic.Bool
+		s = s.with(faulty.Driver{OnReceive: faulty.Deliver(func(s driver.Sink, m driver.Message) {
+			if !forgotten.Load() {
+				s.Deliver(m)
+			}
+		})})
+		s.Interrupt = func(testing.TB, driver.Driver, driver.Driver) func() {
+			forgotten.Store(true)
+			return func() {}
+		}
+		x.Equal("no message arrived within 250ms", failure(t, s, reconnected))
+	})
+
+	t.Run("a message that cannot leave has to be given up", func(t *testing.T) {
+		x := require.New(t)
+		var l line
+		s := correct().with(faulty.Driver{OnSend: func(next driver.Send) driver.Send {
+			return func(ctx context.Context, v any) error {
+				l.mu.Lock() // held for as long as the connection is lost, whatever ctx says
+				defer l.mu.Unlock()
+				return next(ctx, v)
+			}
+		}})
+		s.Interrupt = func(t testing.TB, _, _ driver.Driver) func() {
+			l.mu.Lock()
+			mend := sync.OnceFunc(l.mu.Unlock)
+			t.Cleanup(mend)
+			return mend
+		}
+		x.Contains(failure(t, s, reconnected), "Send did not return within 250ms")
+	})
+	t.Run("a broker that is started again is not the driver's", func(t *testing.T) {
+		x := require.New(t)
+		s := interrupted(correct())
+		interrupt := s.Interrupt
+		broker := func() { go linger(t.Context()) }
+		s.Interrupt = func(t testing.TB, a, b driver.Driver) func() {
+			broker()
+			mend := interrupt(t, a, b)
+			return func() {
+				mend()
+				broker()
+			}
+		}
+		passes(t, s, reconnected)
+
+		// What the driver itself starts to reconnect still is.
+		s = interrupted(correct()).with(faulty.Driver{OnSend: func(next driver.Send) driver.Send {
+			return func(ctx context.Context, v any) error {
+				go linger(t.Context())
+				return next(ctx, v)
+			}
+		}})
+		x.Contains(failure(t, s, reconnected), "Close has returned, and this is still running:")
+	})
+	t.Run("a retained topic has to keep its last message", func(t *testing.T) {
+		x := require.New(t)
+		const check = "a retained topic keeps its last message through a lost connection"
+		skips(t, correct(), check)
+		passes(t, interrupted(correct()), check)
+
+		// losing returns a suite whose connection, while it is lost, has the fault.
+		losing := func(fault func(lost *atomic.Bool) faulty.Driver) suite {
+			var lost atomic.Bool
+			s := correct().with(fault(&lost))
+			s.Interrupt = func(testing.TB, driver.Driver, driver.Driver) func() {
+				lost.Store(true)
+				return func() { lost.Store(false) }
+			}
+			return s
+		}
+		sending := func(refused error) suite {
+			return losing(func(lost *atomic.Bool) faulty.Driver {
+				return faulty.Driver{OnSend: func(next driver.Send) driver.Send {
+					return func(ctx context.Context, v any) error {
+						if lost.Load() {
+							return refused
+						}
+						return next(ctx, v)
+					}
+				}}
+			})
+		}
+		x.Equal("send: not sent", failure(t, sending(driver.ErrNotSent), check))
+		x.Equal("a late subscriber has &{Celsius:1}, not &{Celsius:2}, which was sent while there was no connection",
+			failure(t, sending(nil), check))
+
+		// The subscription is made again, and nobody asks for what it missed.
+		s := losing(func(lost *atomic.Bool) faulty.Driver {
+			return faulty.Driver{OnReceive: faulty.Deliver(func(s driver.Sink, m driver.Message) {
+				if !lost.Load() {
+					s.Deliver(m)
+				}
+			})}
+		})
+		x.Equal("a subscriber from before has &{Celsius:1}, not &{Celsius:2}, which was sent while there was no connection",
+			failure(t, s, check))
+
+		// The broker between the programs starts again with nothing.
+		var forgotten atomic.Bool
+		s = correct().with(faulty.Driver{OnReceive: func(next driver.Receive) driver.Receive {
+			return func(s driver.Sink) (func() error, error) {
+				if forgotten.Load() {
+					return func() error { return nil }, nil
+				}
+				return next(s)
+			}
+		}})
+		s.Interrupt = func(testing.TB, driver.Driver, driver.Driver) func() {
+			forgotten.Store(true)
+			return func() {}
+		}
+		x.Equal("a late subscriber has <nil>, not &{Celsius:1}, which was sent before the connection was lost",
+			failure(t, s, check))
+	})
+
+	// late returns a suite whose driver holds a request back while there is no
+	// connection, and tells its caller err.
+	late := func(err error) suite {
+		var q queue
+		s := correct().with(faulty.Driver{OnCall: func(next driver.Call) driver.Call {
+			return func(ctx context.Context, req, res any) error {
+				if q.hold(func() { _ = next(t.Context(), req, new(response)) }) {
+					return err
+				}
+				return next(ctx, req, res)
+			}
+		}})
+		s.Interrupt = q.interrupt
+		return s
+	}
+	t.Run("a request must not be handled twice", func(t *testing.T) {
+		x := require.New(t)
+		skips(t, correct(), once)
+		passes(t, interrupted(correct()), once)
+
+		// A broker delivers again what nobody has acknowledged, and this driver
+		// acknowledges a request when it is done with it.
+		var handler driver.Handler
+		var handling atomic.Pointer[request]
+		s := correct().with(faulty.Driver{OnHandle: func(next driver.Handler) driver.Handler {
+			handler = next
+			return faulty.Handle(func(ctx context.Context, h driver.Handler, m driver.Message, answer driver.Answer) {
+				req := new(request)
+				_ = m.Decode(req)
+				handling.Store(req)
+				defer handling.CompareAndSwap(req, nil)
+				h.Handle(ctx, m, answer)
+			})(next)
+		}})
+		s.Interrupt = func(testing.TB, driver.Driver, driver.Driver) func() {
+			unacknowledged := handling.Load()
+			return func() {
+				data, err := driver.JSON.Marshal(unacknowledged)
+				require.NoError(t, err)
+				again := observed{driver.Encoded{Data: data, Codec: driver.JSON}, make(chan struct{})}
+				lost := func(context.Context, any, error) error { return nil }
+				go handler.Handle(t.Context(), again, lost)
+				<-again.decoded
+			}
+		}
+		x.Equal("one request was handled 2 times", failure(t, s, once))
+	})
+	t.Run("nor late, whatever its caller was told", func(t *testing.T) {
+		x := require.New(t)
+		for _, err := range []error{errors.New("lost"), driver.ErrNotSent} {
+			x.Equal("a request made while there was no connection was handled when it was back",
+				failure(t, late(err), once))
+		}
+	})
+	t.Run("one that is being handled has been sent", func(t *testing.T) {
+		var lost atomic.Bool
+		s := correct().with(faulty.Driver{OnCall: func(next driver.Call) driver.Call {
+			return func(ctx context.Context, req, res any) error {
+				err := next(ctx, req, res)
+				if lost.Load() && req.(*request).Percent == 1 {
+					return driver.ErrNotSent
+				}
+				return err
+			}
+		}})
+		s.Interrupt = func(testing.TB, driver.Driver, driver.Driver) func() {
+			lost.Store(true)
+			return func() {}
+		}
+		require.Equal(t, "a request was being handled when the connection was lost, and its caller heard: not sent",
+			failure(t, s, once))
+	})
+	t.Run("a message must not come late", func(t *testing.T) {
+		// Only the way from b to a is held back: that one must not go unnoticed.
+		var q queue
+		s := correct()
+		pair := s.Pair
+		s.Pair = func(t testing.TB) (driver.Driver, driver.Driver) {
+			a, b := pair(t)
+			return a, faulty.Driver{OnSend: func(next driver.Send) driver.Send {
+				return func(ctx context.Context, v any) error {
+					m := *v.(*reading)
+					if q.hold(func() { _ = next(context.Background(), &m) }) {
+						return nil
+					}
+					return next(ctx, v)
+				}
+			}}.On(b)
+		}
+		s.Interrupt = q.interrupt
+		require.Contains(t, failure(t, s, reconnected),
+			"messages were sent while there was no connection, and came when it was back, the first of them &{Celsius:1}")
+	})
+	t.Run("a program starts and ends without it", func(t *testing.T) {
+		const starts, ends = "what starts without a connection works once there is one", "a driver closes without a connection"
+		topicsOnly, servicesOnly := correct(), correct()
+		topicsOnly.Service = driver.Endpoint{}
+		servicesOnly.Topic = driver.Endpoint{}
+		for name, s := range map[string]suite{"both": correct(), "topics": topicsOnly, "services": servicesOnly} {
+			t.Run("on a transport with "+name, func(t *testing.T) {
+				passes(t, interrupted(s), starts)
+				passes(t, interrupted(s), ends)
+			})
+		}
+		x := require.New(t)
+		skips(t, correct(), starts)
+		skips(t, correct(), ends)
+
+		// apart returns a suite whose drivers have the fault while they are apart.
+		apart := func(fault func(down *atomic.Bool) faulty.Driver) suite {
+			var down atomic.Bool
+			s := correct().with(fault(&down))
+			s.Interrupt = func(testing.TB, driver.Driver, driver.Driver) func() {
+				down.Store(true)
+				return func() { down.Store(false) }
+			}
+			return s
+		}
+		refused := errors.New("connection refused")
+		x.Equal("open: connection refused", failure(t, apart(func(down *atomic.Bool) faulty.Driver {
+			return faulty.Driver{OnOpen: func(ctx context.Context, next func(context.Context) error) error {
+				if down.Load() {
+					return refused
+				}
+				return next(ctx)
+			}}
+		}), starts))
+		x.Equal("start receiving: connection refused", failure(t, apart(func(down *atomic.Bool) faulty.Driver {
+			return faulty.Driver{OnReceive: func(next driver.Receive) driver.Receive {
+				return func(s driver.Sink) (func() error, error) {
+					if down.Load() {
+						return nil, refused
+					}
+					return next(s)
+				}
+			}}
+		}), starts))
+
+		waits := func(down *atomic.Bool) {
+			for down.Load() && t.Context().Err() == nil {
+				time.Sleep(time.Millisecond)
+			}
+		}
+		x.Contains(failure(t, apart(func(down *atomic.Bool) faulty.Driver {
+			return faulty.Driver{OnReceive: func(next driver.Receive) driver.Receive {
+				return func(s driver.Sink) (func() error, error) {
+					stop, err := next(s)
+					return func() error { waits(down); return stop() }, err
+				}
+			}}
+		}), ends), "stop did not return within 250ms")
+		x.Contains(failure(t, apart(func(down *atomic.Bool) faulty.Driver {
+			return faulty.Driver{OnClose: func(next func() error) error { waits(down); return next() }}
+		}), ends), "Close did not return within 250ms")
+	})
+}
+
+// A driver that starts something for an endpoint when it opens is prone to wait
+// for that when it closes, opened or not.
+func TestSuite_NeverOpened(t *testing.T) {
+	const check = "a driver that was never opened closes"
+	for _, c := range []struct {
+		name     string
+		declares driver.Endpoint
+		without  func(s *suite)
+	}{
+		{"a topic", correct().Topic, func(s *suite) { s.Service = driver.Endpoint{} }},
+		{"a service", correct().Service, func(s *suite) { s.Topic = driver.Endpoint{} }},
+	} {
+		t.Run(c.name+" is declared for it", func(t *testing.T) {
+			var declared atomic.Bool
+			s := correct().with(faulty.Driver{
+				OnDeclare: func(ep *driver.Endpoint) error {
+					declared.Store(*ep == c.declares)
+					return nil
+				},
+				OnClose: func(next func() error) error {
+					if declared.Load() {
+						<-t.Context().Done()
+					}
+					return next()
+				},
+			})
+			c.without(&s)
+			require.Contains(t, failure(t, s, check), "Close did not return within 250ms")
+		})
+	}
+}
+
+func TestSuite_WithoutAnEndpoint(t *testing.T) {
+	refuse := func(refused func(ep *driver.Endpoint) bool) faulty.Driver {
+		return faulty.Driver{OnDeclare: func(ep *driver.Endpoint) error {
+			if refused(ep) {
+				return errors.ErrUnsupported
+			}
+			return nil
+		}}
+	}
+
+	t.Run("a driver that cannot retain a topic has to refuse one", func(t *testing.T) {
+		x := require.New(t)
+		s := correct()
+		s.Retained = driver.Endpoint{}
+
+		x.Contains(failure(t, s, "a retained topic is refused"), "publishing {Name:/greenhouse/temperature")
+		refusing := s.with(refuse(func(ep *driver.Endpoint) bool { return ep.Retained }))
+		passes(t, refusing, "a retained topic is refused")
+
+		// It is the reader that starts too late.
+		var published atomic.Bool
+		halfway := s.with(refuse(func(ep *driver.Endpoint) bool { return ep.Retained && !published.Swap(true) }))
+		x.Regexp(`^subscribing to \{Name:/greenhouse/temperature.*\} returned <nil>, not an error that wraps errors\.ErrUnsupported`,
+			failure(t, halfway, "a retained topic is refused"))
+	})
+	t.Run("a driver that cannot find topics has to refuse a pattern", func(t *testing.T) {
+		x := require.New(t)
+		s := correct()
+		s.Pattern = driver.Endpoint{}
+
+		x.Contains(failure(t, s, "a pattern is refused"), "returned <nil>, not an error that wraps errors.ErrUnsupported")
+		s = s.with(refuse(func(ep *driver.Endpoint) bool { return driver.IsPattern(ep.Name) }))
+		passes(t, s, "a pattern is refused")
+	})
+	t.Run("a transport without topics is not checked for them", func(t *testing.T) {
+		s := correct()
+		s.Topic = driver.Endpoint{}
+
+		skips(t, s, "messages arrive in the order they were sent")
+		passes(t, s, "a slow handler holds up nothing else")
+		passes(t, s, "a driver that was never opened closes")
+	})
+	t.Run("a transport without services is not checked for them", func(t *testing.T) {
+		s := correct()
+		s.Service = driver.Endpoint{}
+
+		skips(t, s, "every call gets the answer to its own request")
+		passes(t, s, "messages arrive in the order they were sent")
+		passes(t, s, "a driver that was never opened closes")
+	})
+	t.Run("the default time to settle is long enough to matter", func(t *testing.T) {
+		x := require.New(t)
+		s := correct()
+		s.Settle = 0
+
+		began := time.Now()
+		passes(t, s, "a late subscriber hears nothing old")
+		x.GreaterOrEqual(time.Since(began), 200*time.Millisecond)
+	})
+}
+
+// opaque is a message that reflect.DeepEqual cannot compare, as those of protobuf
+// are.
+type opaque struct {
+	Celsius int
+	size    int // set by whoever encodes it
+}
+
+type opaqueCodec struct{ driver.Codec }
+
+func (c opaqueCodec) Marshal(v any) ([]byte, error) {
+	data, err := c.Codec.Marshal(v)
+	if m, ok := v.(*opaque); ok {
+		m.size = len(data)
+	}
+	return data, err
+}
+
+func TestSuite_Equal(t *testing.T) {
+	s := Suite[opaque, request, response]{
+		Pair: func(testing.TB) (a, b driver.Driver) {
+			n := memory.NewNetwork(opaqueCodec{driver.JSON})
+			return n.Driver(), n.Driver()
+		},
+		Topic:   driver.Endpoint{Name: "/greenhouse/temperature"},
+		Message: func(i int) *opaque { return &opaque{Celsius: i} },
+		Settle:  5 * time.Millisecond,
+	}
+	require.Contains(t, failure(t, s, "messages arrive in the order they were sent"), "received 20 messages")
+
+	s.Equal = func(a, b any) bool { return a.(*opaque).Celsius == b.(*opaque).Celsius }
+	passes(t, s, "messages arrive in the order they were sent")
+}
+
+func TestGate_ManyWait(t *testing.T) {
+	x := require.New(t)
+	g := newGate()
+	done := make(chan struct{})
+	for range 2 {
+		go func() {
+			g.wait()
+			done <- struct{}{}
+		}()
+	}
+	<-g.reached
+	select {
+	case <-done:
+		x.Fail("nobody passes a gate that is not open")
+	case <-time.After(5 * time.Millisecond):
+	}
+	g.open()
+	<-done
+	<-done
+	g.open() // it is open already
+	g.wait()
+}

@@ -1,0 +1,336 @@
+package threepio_test
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/heojeongbo/threepio"
+	"github.com/heojeongbo/threepio/driver"
+	"github.com/heojeongbo/threepio/internal/faulty"
+	"github.com/heojeongbo/threepio/memory"
+)
+
+// lastWord is how long a node that closes waits for its answers to leave.
+const lastWord = time.Second
+
+func TestHandle(t *testing.T) {
+	t.Run("the program hears that it did not answer", func(t *testing.T) {
+		x := require.New(t)
+		var failing log
+		a, b := newPair(t)
+		b.Hooks.Failing = failing.add
+		c := threepio.NewClient(a, setValve, time.Second)
+		wrong := threepio.NewClient(a, threepio.Service[[]string, valveResponse]{Name: setValve.Name}, time.Second)
+		threepio.Handle(b, setValve, func(ctx context.Context, req *valveRequest) (*valveResponse, error) {
+			switch {
+			case req.Percent < 0:
+				return nil, errors.New("it is a valve, not a pump")
+			case req.Percent > 100:
+				return nil, nil
+			}
+			return set(ctx, req)
+		})
+		open(t, a, b)
+
+		for range 2 {
+			_, err := c.Call(t.Context(), &valveRequest{-1})
+			x.ErrorIs(err, threepio.ErrRefused)
+		}
+		x.Equal([]string{`threepio: serve "/greenhouse/valve/set": it is a valve, not a pump`}, failing.all(), "once")
+
+		_, err := c.Call(t.Context(), &valveRequest{1})
+		x.NoError(err)
+		_, err = c.Call(t.Context(), &valveRequest{101})
+		x.ErrorIs(err, threepio.ErrRefused)
+		x.ErrorContains(err, "the handler returned neither a response nor an error")
+
+		_, err = c.Call(t.Context(), &valveRequest{1})
+		x.NoError(err)
+		_, err = wrong.Call(t.Context(), &[]string{"open"})
+		x.ErrorIs(err, threepio.ErrRefused)
+		x.ErrorContains(err, "decode the request")
+		x.Len(failing.all(), 3)
+	})
+	t.Run("a request that arrives while the node opens waits for that", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			x := require.New(t)
+			net := memory.NewNetwork(driver.JSON)
+			a := newNode(t, net.Driver())
+			c := threepio.NewClient(a, setValve, time.Hour)
+			open(t, a)
+			answered := make(chan error, 1)
+
+			// The transport is open a while before the node is.
+			var b *threepio.Node
+			b = newNode(t, faulty.Driver{OnOpen: func(ctx context.Context, next func(context.Context) error) error {
+				err := next(ctx)
+				go func() {
+					_, err := c.Call(t.Context(), &valveRequest{30})
+					answered <- err
+				}()
+				synctest.Wait()
+				x.Empty(answered)
+				return err
+			}}.On(net.Driver()))
+			p := threepio.NewPublisher(b, temperature)
+			threepio.Handle(b, setValve, func(ctx context.Context, req *valveRequest) (*valveResponse, error) {
+				// It uses the node, which it could not have before.
+				if err := p.Send(ctx, &reading{}); err != nil {
+					return nil, err
+				}
+				return set(ctx, req)
+			})
+			open(t, b)
+			x.NoError(<-answered)
+		})
+	})
+	t.Run("a request that arrives while the node fails to open is not served", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			x := require.New(t)
+			net := memory.NewNetwork(driver.JSON)
+			a := newNode(t, net.Driver())
+			c := threepio.NewClient(a, setValve, time.Hour)
+			open(t, a)
+			answered := make(chan error, 1)
+
+			b := newNode(t, faulty.Driver{OnOpen: func(ctx context.Context, next func(context.Context) error) error {
+				err := next(ctx)
+				go func() {
+					_, err := c.Call(t.Context(), &valveRequest{30})
+					answered <- err
+				}()
+				synctest.Wait()
+				return errors.Join(err, errFault)
+			}}.On(net.Driver()))
+			threepio.Handle(b, setValve, func(context.Context, *valveRequest) (*valveResponse, error) {
+				t.Error("it is served by a node that is not open")
+				return nil, nil
+			})
+
+			x.ErrorIs(b.Open(t.Context()), errFault)
+			err := <-answered
+			x.ErrorIs(err, threepio.ErrRefused)
+			x.ErrorContains(err, "the node is closed")
+		})
+	})
+	t.Run("the node closing ends the handler's context, and waits for it", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			x := require.New(t)
+			var failing log
+			a, b := newPair(t)
+			b.Hooks.Failing = failing.add
+			c := threepio.NewClient(a, setValve, time.Hour)
+			var left error
+			threepio.Handle(b, setValve, func(ctx context.Context, _ *valveRequest) (*valveResponse, error) {
+				<-ctx.Done()
+				time.Sleep(time.Second) // it puts things in order
+				left = ctx.Err()
+				return nil, left
+			})
+			open(t, a, b)
+			go func() { _, _ = c.Call(t.Context(), &valveRequest{30}) }()
+			synctest.Wait()
+
+			x.NoError(b.Close())
+			x.ErrorIs(left, context.Canceled)
+			x.Empty(failing.all(), "it was told to end")
+		})
+	})
+	t.Run("another node it uses is not the one that closed", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			x := require.New(t)
+			a, b := newPair(t)
+			other := newFaulty(t, faulty.Driver{
+				OnSend: func(driver.Send) driver.Send {
+					return func(ctx context.Context, _ any) error {
+						<-ctx.Done()
+						return ctx.Err()
+					}
+				},
+				OnCall: func(driver.Call) driver.Call {
+					return func(ctx context.Context, _, _ any) error {
+						<-ctx.Done()
+						return ctx.Err()
+					}
+				},
+			})
+			p := threepio.NewPublisher(other, temperature)
+			further := threepio.NewClient(other, setValve, time.Hour)
+			c := threepio.NewClient(a, setValve, time.Hour)
+			var sent, called error
+			threepio.Handle(b, setValve, func(ctx context.Context, req *valveRequest) (*valveResponse, error) {
+				var both sync.WaitGroup
+				both.Go(func() { sent = p.Send(ctx, &reading{}) })
+				both.Go(func() { _, called = further.Call(ctx, req) })
+				both.Wait()
+				return nil, sent
+			})
+			open(t, a, b, other)
+			go func() { _, _ = c.Call(t.Context(), &valveRequest{30}) }()
+			synctest.Wait()
+
+			x.NoError(b.Close())
+			for _, err := range []error{sent, called} {
+				x.ErrorIs(err, context.Canceled)
+				x.NotErrorIs(err, threepio.ErrClosed, "it is open")
+			}
+		})
+	})
+	t.Run("an optional one that cannot be served leaves the program running", func(t *testing.T) {
+		x := require.New(t)
+		var unavailable log
+		n := newFaulty(t, faulty.Driver{OnDeclare: func(*driver.Endpoint) error { return errFault }})
+		n.Hooks.Unavailable = unavailable.add
+		for range 2 {
+			threepio.Handle(n, setValve, set, threepio.Optional())
+		}
+		open(t, n)
+		const why = `threepio: serve "/greenhouse/valve/set": fault`
+		x.Equal([]string{why, why}, unavailable.all(), "it has no handler yet that would be in the way")
+	})
+}
+
+// What a driver may do with a request, and what it has to be spared.
+func TestHandle_Answer(t *testing.T) {
+	// serving returns a client, and the node that serves it on a driver with the
+	// fault.
+	serving := func(t *testing.T, fault faulty.Driver) (c *threepio.Client[valveRequest, valveResponse], b *threepio.Node) {
+		net := memory.NewNetwork(driver.JSON)
+		a := newNode(t, net.Driver())
+		c = threepio.NewClient(a, setValve, time.Hour)
+		open(t, a)
+		return c, newNode(t, fault.On(net.Driver()))
+	}
+	// answering has the driver answer with f.
+	answering := func(f func(ctx context.Context, answer func(ctx context.Context) error) error) faulty.Driver {
+		return faulty.Driver{OnHandle: faulty.Handle(func(ctx context.Context, h driver.Handler, req driver.Message, answer driver.Answer) {
+			h.Handle(ctx, req, func(ctx context.Context, res any, err error) error {
+				return f(ctx, func(ctx context.Context) error { return answer(ctx, res, err) })
+			})
+		})}
+	}
+
+	t.Run("the last answers are out before the transport closes", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			x := require.New(t)
+			var order log
+			slow := answering(func(ctx context.Context, answer func(ctx context.Context) error) error {
+				time.Sleep(lastWord / 2)
+				order.add(threepio.Endpoint{}, fmt.Errorf("answered, %v", ctx.Err()))
+				return answer(ctx)
+			})
+			slow.OnClose = func(next func() error) error {
+				order.add(threepio.Endpoint{}, errors.New("closed"))
+				return next()
+			}
+			c, b := serving(t, slow)
+			threepio.Handle(b, setValve, func(ctx context.Context, req *valveRequest) (*valveResponse, error) {
+				<-ctx.Done()
+				return set(ctx, req)
+			})
+			open(t, b)
+			answered := make(chan error, 1)
+			go func() {
+				_, err := c.Call(t.Context(), &valveRequest{30})
+				answered <- err
+			}()
+			synctest.Wait()
+
+			x.NoError(b.Close())
+			x.NoError(<-answered)
+			x.Equal([]string{"answered, <nil>", "closed"}, order.all())
+		})
+	})
+	t.Run("a transport that does not take them holds up the program for a moment", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			x := require.New(t)
+			var failing log
+			var gaveUp error
+			c, b := serving(t, answering(func(ctx context.Context, answer func(ctx context.Context) error) error {
+				<-ctx.Done()
+				gaveUp = ctx.Err()
+				_ = answer(ctx) // for the caller to end
+				return gaveUp
+			}))
+			b.Hooks.Failing = failing.add
+			threepio.Handle(b, setValve, set)
+			open(t, b)
+			go func() { _, _ = c.Call(t.Context(), &valveRequest{30}) }()
+			time.Sleep(time.Hour) // which is no reason to give up
+
+			start := time.Now()
+			x.NoError(b.Close())
+			x.Equal(lastWord, time.Since(start))
+			x.ErrorIs(gaveUp, context.Canceled)
+			x.Empty(failing.all(), "it was told to end")
+		})
+	})
+	t.Run("the program hears of one that does not get out", func(t *testing.T) {
+		x := require.New(t)
+		var failing log
+		c, b := serving(t, answering(func(ctx context.Context, answer func(ctx context.Context) error) error {
+			return errors.Join(errFault, answer(ctx))
+		}))
+		b.Hooks.Failing = failing.add
+		threepio.Handle(b, setValve, set)
+		open(t, b)
+
+		_, err := c.Call(t.Context(), &valveRequest{30})
+		x.NoError(err)
+		x.NoError(b.Close())
+		x.Equal([]string{`threepio: serve "/greenhouse/valve/set": answer: fault`}, failing.all())
+	})
+	t.Run("the program hears that no request arrives", func(t *testing.T) {
+		x := require.New(t)
+		var failing log
+		var h driver.Handler
+		c, b := serving(t, faulty.Driver{OnHandle: func(next driver.Handler) driver.Handler {
+			h = next
+			return next
+		}})
+		b.Hooks.Failing = failing.add
+		threepio.Handle(b, setValve, set)
+		open(t, b)
+
+		h.Fail(errFault)
+		h.Fail(errFault)
+		x.Equal([]string{`threepio: serve "/greenhouse/valve/set": fault`}, failing.all(), "once")
+		_, err := c.Call(t.Context(), &valveRequest{30})
+		x.NoError(err)
+		h.Fail(errFault)
+		x.Len(failing.all(), 2)
+	})
+	t.Run("the driver's context brings something along and ends nothing", func(t *testing.T) {
+		type trace struct{}
+		x := require.New(t)
+		over, end := context.WithCancel(context.WithValue(t.Context(), trace{}, "7f3a"))
+		end()
+		c, b := serving(t, faulty.Driver{OnHandle: faulty.Handle(func(_ context.Context, h driver.Handler, req driver.Message, answer driver.Answer) {
+			h.Handle(over, req, func(ctx context.Context, res any, err error) error {
+				return errors.Join(ctx.Err(), answer(ctx, res, err))
+			})
+		})})
+		b.Hooks.Failing = func(_ threepio.Endpoint, err error) { t.Error(err) }
+		threepio.Handle(b, setValve, func(ctx context.Context, req *valveRequest) (*valveResponse, error) {
+			if id := ctx.Value(trace{}); id != "7f3a" {
+				return nil, fmt.Errorf("the trace is %v", id)
+			}
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return set(ctx, req)
+		})
+		open(t, b)
+
+		_, err := c.Call(t.Context(), &valveRequest{30})
+		x.NoError(err)
+		x.NoError(b.Close())
+	})
+}

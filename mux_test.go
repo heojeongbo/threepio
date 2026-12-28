@@ -1,0 +1,117 @@
+package threepio_test
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/heojeongbo/threepio"
+	"github.com/heojeongbo/threepio/driver"
+	"github.com/heojeongbo/threepio/drivertest"
+	"github.com/heojeongbo/threepio/internal/faulty"
+	"github.com/heojeongbo/threepio/memory"
+)
+
+func isValve(ep threepio.Endpoint) bool { return strings.Contains(ep.Name, "/valve/") }
+
+func TestMux_Conforms(t *testing.T) {
+	// Topics on one network, and the service on another.
+	drivertest.Suite[reading, valveRequest, valveResponse]{
+		Pair: func(testing.TB) (a, b driver.Driver) {
+			topics, services := memory.NewNetwork(driver.JSON), memory.NewNetwork(driver.JSON)
+			end := func() driver.Driver {
+				return threepio.Mux(topics.Driver(), threepio.Route{Match: isValve, Driver: services.Driver()})
+			}
+			return end(), end()
+		},
+		Topic:    driver.Endpoint(temperature),
+		Retained: driver.Endpoint(door),
+		Pattern:  driver.Endpoint{Name: "/{where}/temperature"},
+		Message:  func(i int) *reading { return &reading{i} },
+		Service:  driver.Endpoint(setValve),
+		Request:  func(i int) *valveRequest { return &valveRequest{i} },
+		Response: func(req *valveRequest) *valveResponse { return (*valveResponse)(req) },
+		Settle:   5 * time.Millisecond,
+	}.Run(t)
+}
+
+func TestMux(t *testing.T) {
+	t.Run("an endpoint belongs to the first route that matches it, or to the fallback", func(t *testing.T) {
+		x := require.New(t)
+		var used log
+		named := func(name string) driver.Driver {
+			return faulty.Driver{OnDeclare: func(ep *driver.Endpoint) error {
+				used.add(*ep, errors.New(name+" "+ep.Name))
+				return nil
+			}}.On(memory.NewNetwork(driver.JSON).Driver())
+		}
+		n := newNode(t, threepio.Mux(named("fallback"),
+			threepio.Route{Match: isValve, Driver: named("first")},
+			threepio.Route{Match: isValve, Driver: named("second")},
+			threepio.Route{Match: func(ep threepio.Endpoint) bool { return ep.Retained }, Driver: named("third")},
+		))
+		threepio.NewPublisher(n, temperature)
+		threepio.NewStream(n, door)
+		threepio.NewClient(n, setValve, time.Second)
+		threepio.Handle(n, setValve, set)
+		x.Equal([]string{
+			"fallback /greenhouse/temperature",
+			"third /greenhouse/door",
+			"first /greenhouse/valve/set",
+			"first /greenhouse/valve/set",
+		}, used.all())
+	})
+	t.Run("what fails on one transport is not tried on another", func(t *testing.T) {
+		x := require.New(t)
+		other := memory.NewNetwork(driver.JSON)
+		served := 0
+		b := newNode(t, other.Driver())
+		threepio.Handle(b, setValve, func(ctx context.Context, req *valveRequest) (*valveResponse, error) {
+			served++
+			return set(ctx, req)
+		})
+		a := newNode(t, threepio.Mux(other.Driver(),
+			threepio.Route{Match: isValve, Driver: memory.NewNetwork(driver.JSON).Driver()}))
+		c := threepio.NewClient(a, setValve, time.Second)
+		open(t, a, b)
+
+		_, err := c.Call(t.Context(), &valveRequest{30})
+		x.ErrorIs(err, threepio.ErrNotSent)
+		x.Zero(served)
+	})
+
+	// life has two transports in one, whose opening and closing it notes.
+	life := func(l *log, first, second error) driver.Driver {
+		noted := func(name string, err error) driver.Driver {
+			return faulty.Driver{
+				OnOpen: func(ctx context.Context, next func(context.Context) error) error {
+					l.add(threepio.Endpoint{}, errors.New("open "+name))
+					return errors.Join(next(ctx), err)
+				},
+				OnClose: func(next func() error) error {
+					l.add(threepio.Endpoint{}, errors.New("close "+name))
+					return errors.Join(next(), err)
+				},
+			}.On(memory.NewNetwork(driver.JSON).Driver())
+		}
+		return threepio.Mux(noted("first", first), threepio.Route{Match: isValve, Driver: noted("second", second)})
+	}
+	t.Run("they open together and close in reverse", func(t *testing.T) {
+		x := require.New(t)
+		var l log
+		n := newNode(t, life(&l, nil, nil))
+		open(t, n)
+		x.NoError(n.Close())
+		x.Equal([]string{"open first", "open second", "close second", "close first"}, l.all())
+	})
+	t.Run("if one does not open none stays open", func(t *testing.T) {
+		x := require.New(t)
+		var l log
+		x.ErrorIs(newNode(t, life(&l, errFault, nil)).Open(t.Context()), errFault)
+		x.Equal([]string{"open first", "close second", "close first"}, l.all())
+	})
+}

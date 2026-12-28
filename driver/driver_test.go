@@ -1,0 +1,153 @@
+package driver_test
+
+import (
+	"context"
+	"errors"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/heojeongbo/threepio/driver"
+)
+
+func TestMatch(t *testing.T) {
+	for _, c := range []struct {
+		pattern, name string
+		want          bool
+	}{
+		{"/room/light", "/room/light", true},
+		{"/room/light", "/room/heater", false},
+		{"/room/light", "/room", false},
+		{"/room", "/room/light", false},
+		{"/room/", "/room", false},
+		{"/room", "/room/", false},
+
+		{"/room/{id}/light", "/room/3/light", true},
+		{"/room/{id}/light", "/room/3/heater", false},
+		{"/room/{id}/light", "/room//light", false},
+		{"/room/{id}/light", "/room/3", false},
+		{"/room/{id}", "/room/3", true},
+		{"/room/{id}", "/room/3/light", false},
+		{"/room/{id}", "/room", false},
+		{"/{a}/{b}", "/room/3", true},
+
+		{"/room/{rest...}", "/room/3/light", true},
+		{"/room/{rest...}", "/room/3", true},
+		{"/room/{rest...}", "/room/", false},
+		{"/room/{rest...}", "/room", false},
+		{"/room/{rest...}", "/hall/3", false},
+	} {
+		t.Run(c.pattern+" and "+c.name, func(t *testing.T) {
+			require.Equal(t, c.want, driver.Match(c.pattern, c.name))
+		})
+	}
+}
+
+func TestIsPattern(t *testing.T) {
+	x := require.New(t)
+	x.True(driver.IsPattern("/room/{id}/light"))
+	x.False(driver.IsPattern("/room/3/light"))
+}
+
+type reading struct{ Celsius float64 }
+
+func TestJSON(t *testing.T) {
+	t.Run("a message comes back as it was", func(t *testing.T) {
+		x := require.New(t)
+		data, err := driver.JSON.Marshal(&reading{Celsius: 21.5})
+		x.NoError(err)
+
+		m := driver.Encoded{Topic: "/temperature", Data: data, Codec: driver.JSON}
+		var got reading
+		x.NoError(m.Decode(&got))
+		x.Equal(reading{Celsius: 21.5}, got)
+		x.Equal("/temperature", m.Name())
+	})
+	t.Run("what is not a message is an error", func(t *testing.T) {
+		m := driver.Encoded{Data: []byte("{"), Codec: driver.JSON}
+		require.Error(t, m.Decode(&reading{}))
+	})
+}
+
+// line only connects.
+type line struct{}
+
+func (line) Open(context.Context) error { return nil }
+func (line) Close() error               { return nil }
+
+// bus does everything.
+type bus struct{ line }
+
+func (bus) DeclarePublisher(driver.Endpoint) (driver.Send, error) {
+	return func(context.Context, any) error { return nil }, nil
+}
+
+func (bus) DeclareSubscriber(driver.Endpoint, driver.Reading) (driver.Receive, error) {
+	return func(driver.Sink) (func() error, error) { return nil, nil }, nil
+}
+
+func (bus) DeclareCaller(driver.Endpoint) (driver.Call, error) {
+	return func(context.Context, any, any) error { return nil }, nil
+}
+
+func (bus) DeclareServer(driver.Endpoint, driver.Handler) error { return nil }
+
+// readOnly is a layer that takes sending away and says nothing about the rest.
+type readOnly struct{ driver.Driver }
+
+var errReadOnly = errors.New("read only")
+
+func (l readOnly) Next() driver.Driver { return l.Driver }
+
+func (readOnly) DeclarePublisher(driver.Endpoint) (driver.Send, error) { return nil, errReadOnly }
+
+func TestFind(t *testing.T) {
+	t.Run("an operation is found behind a layer that says nothing about it", func(t *testing.T) {
+		x := require.New(t)
+		d := readOnly{readOnly{bus{}}}
+
+		_, ok := any(d).(driver.Caller)
+		x.False(ok, "the layer itself does not call")
+
+		c, ok := driver.Find[driver.Caller](d)
+		x.True(ok)
+		x.Equal(bus{}, c)
+	})
+	t.Run("a layer that has something to say about it comes first", func(t *testing.T) {
+		x := require.New(t)
+		_, err := driver.DeclarePublisher(readOnly{bus{}}, driver.Endpoint{})
+		x.ErrorIs(err, errReadOnly)
+	})
+	t.Run("what nobody behind it does is not found", func(t *testing.T) {
+		_, ok := driver.Find[driver.Caller](readOnly{line{}})
+		require.False(t, ok)
+	})
+}
+
+func TestDeclare(t *testing.T) {
+	declare := map[string]func(d driver.Driver) error{
+		"publish": func(d driver.Driver) error {
+			_, err := driver.DeclarePublisher(d, driver.Endpoint{})
+			return err
+		},
+		"subscribe": func(d driver.Driver) error {
+			_, err := driver.DeclareSubscriber(d, driver.Endpoint{}, driver.Reading{})
+			return err
+		},
+		"call": func(d driver.Driver) error {
+			_, err := driver.DeclareCaller(d, driver.Endpoint{})
+			return err
+		},
+		"serve": func(d driver.Driver) error { return driver.DeclareServer(d, driver.Endpoint{}, nil) },
+	}
+	for op, f := range declare {
+		t.Run(op, func(t *testing.T) {
+			x := require.New(t)
+			x.NoError(f(bus{}))
+
+			err := f(line{})
+			x.ErrorIs(err, errors.ErrUnsupported)
+			x.ErrorContains(err, "the transport does not "+op)
+		})
+	}
+}

@@ -1,0 +1,230 @@
+<p align="center">
+  <img src="docs/threepio.svg" width="420" alt="A small plug with a face stands on its three pins, between a speech bubble with a wave in it and one with a row of blocks.">
+</p>
+
+# threepio
+
+Typed messages between programs, whatever carries them.
+
+```sh
+go get github.com/heojeongbo/threepio
+```
+
+A program that talks to others tends to grow around its transport. The client
+library's handles, names and delivery settings end up in every file, a test
+needs the real thing running, and moving to another transport means touching
+all of it.
+
+`threepio` puts the transport behind one small interface. A program declares
+what it reads, sends, calls and serves, and is handed the rest:
+
+| | knows | does not know |
+|---|---|---|
+| the contract | names, message types, which topics keep their last message | any transport |
+| the program | the contract, and what it needs of each part of it | any transport |
+| a driver | one transport | any program, or any message |
+| `main` | which driver it is today | |
+
+```mermaid
+flowchart LR
+    subgraph program["your program"]
+        contract["the contract<br/>Topic, Service"] --> uses["State, Stream, Publisher,<br/>Client, Handle"]
+    end
+    uses --> node["Node"] --> boundary{{"driver.Driver"}}
+    boundary --> memory["memory<br/>for tests"]
+    boundary --> yours["a driver of yours"] --> transport[("a transport")]
+    boundary --> mux["Mux<br/>several drivers as one"]
+```
+
+Nothing is global and nothing registers itself. The library depends on nothing
+but the standard library, and its tests see to that.
+
+## Usage
+
+**The contract is a value.** It binds a name to a message type once, for every
+program that shares it:
+
+```go
+var (
+	Temperature = threepio.Topic[Reading]{Name: "/greenhouse/temperature"}
+	DoorState   = threepio.Topic[Door]{Name: "/greenhouse/door", Retained: true}
+	SetValve    = threepio.Service[ValveRequest, ValveResponse]{Name: "/greenhouse/valve/set"}
+)
+```
+
+**The program is given its transport.** It declares what it needs, and `Open`
+fails if any of it cannot be had:
+
+```go
+// New returns a thermostat on the transport of d.
+func New(d driver.Driver) *Thermostat {
+	n := threepio.New(d)
+	return &Thermostat{
+		Node:        n,
+		temperature: threepio.NewState(n, greenhouse.Temperature, 2*time.Second),
+		valve:       threepio.NewClient(n, greenhouse.SetValve, 3*time.Second),
+	}
+}
+
+// Step looks once, and opens the valve if it is too warm.
+func (t *Thermostat) Step(ctx context.Context) error {
+	now, ok := t.temperature.Get()
+	if !ok {
+		return ErrNoReading // a sensor that went quiet does not still read 20 °C
+	}
+	if now.Celsius <= 30 {
+		return nil
+	}
+	_, err := t.valve.Call(ctx, &greenhouse.ValveRequest{Percent: 100})
+	return err
+}
+```
+
+**Its test hands it another one.** The other side is one more node, on a network
+in memory where a message has arrived when `Send` returns, so there is nothing
+to wait for and nothing to start:
+
+```go
+net := memory.NewNetwork(driver.JSON)
+// ...
+th := thermostat.New(net.Driver())
+defer th.Close()
+x.NoError(th.Open(t.Context()))
+// ...
+x.NoError(temperature.Send(t.Context(), &greenhouse.Reading{Celsius: 31}))
+x.NoError(th.Step(t.Context()))
+x.Equal(100, valve)
+```
+
+The whole of it is in [`examples`](examples).
+
+## What to declare
+
+| A program that | declares | and uses |
+|---|---|---|
+| needs to know what is true now | `NewState(n, topic, staleAfter)` | `Get`: the newest message, unless it is too old |
+| reads back what it changed | the same | `Wait`: the newest message that arrived after a given time |
+| handles every message | `NewStream(n, topic)` | `Subscribe`: a queue of its own, for as long as it reads |
+| sends | `NewPublisher(n, topic)` | `Send` |
+| asks others for something | `NewClient(n, service, timeout)` | `Call` |
+| does something for others | `Handle(n, service, fn)` | |
+
+`Optional()` lets the program run where the transport does not have an endpoint,
+and `Every(d)` says how often a new message is enough.
+
+## What an error says
+
+Whether a request can be sent again is the first thing to know about one that
+failed, so it is the first thing its error says:
+
+| `errors.Is(err, …)` | What happened | Asking again |
+|---|---|---|
+| `ErrNotSent` | nobody got it, and nobody will | repeats nothing |
+| `ErrNoAnswer` | it left, and nobody knows what became of it | may do it twice |
+| `ErrRefused` | the other side said no | gets the same answer, most likely |
+
+No request is ever sent again behind the program's back. None is kept either,
+for when there is somebody to take it: a valve that opens an hour after somebody
+gave up on it is worse than one that does not.
+
+## Transports
+
+| Driver | |
+|---|---|
+| [`memory`](memory) | stays within the process: for tests, and for running without the other side |
+| [`examples/udp`](examples/udp) | topics in UDP datagrams, to learn from |
+| `threepio.Mux` | several as one: each endpoint belongs to one of them, for a program that is part here and part there |
+
+A driver for the transport you have is yours to write, next to whatever knows
+that transport. It connects and disconnects, and implements what the transport
+can do out of publish, subscribe, call and serve. A program that declares
+anything else is told so when it opens. [`docs/DRIVERS.md`](docs/DRIVERS.md)
+walks through one, and package [`drivertest`](drivertest) checks it: the order of
+messages, what happens around closing, whether a slow handler holds anybody up,
+what becomes of a lost connection, and a good many things more.
+
+## Many at once
+
+A program that deals with many others of one kind, such as one screen that
+controls every greenhouse, opens a node for each. One that hangs or fails holds
+up nobody else's, and one that goes away takes only its own node with it.
+
+Where they share a transport, each has the same endpoints under a name of its
+own, and a pattern reads them all:
+
+```go
+north := threepio.NewPublisher(n, greenhouse.Temperature.Under("/house/north"))
+all := threepio.NewStream(n, greenhouse.Temperature.Under("/house/{name}"))
+```
+
+## What holds on every transport
+
+- **Found at startup.** An endpoint that cannot be used is in the error of
+  `Open`, along with every other one, and not in the silence of a message that
+  never arrives.
+- **No reader holds up another.** One that falls behind loses the oldest
+  messages of its own queue, and can ask how many.
+- **Current, or not there.** `Get` never returns a message older than the program
+  said it may be.
+- **No more than asked for.** With `Every`, a reader gets the newest message that
+  often, however many the transport delivers.
+- **A last message is not lost.** Whoever subscribes to a retained topic late
+  hears it, even if it was sent before there was a connection, or if the broker
+  has been started again since.
+- **Decoded once.** However many subscribe to a `State` or a `Stream`, they share
+  each message. Do not change it.
+- **Nothing after Close, and nothing lost by it.** When `Close` returns, every
+  send, call and handler has too, what they sent is out, and nothing of the node
+  is running.
+
+## What it leaves out
+
+Acknowledged messages, work queues and streaming calls. They are not the same
+thing on any two transports, and a program that needs them depends on more than
+how its messages are carried.
+
+## Cost
+
+What the package adds to a message, over a transport that costs nothing
+(`go test -run='^$' -bench=. -benchmem`, Apple M4 Pro, Go 1.26.4):
+
+| | Time | Allocations |
+|---|---:|---:|
+| `State.Get` | 14 ns | 0 |
+| `Publisher.Send` | 220 ns | 6 |
+| `Client.Call` | 560 ns | 14 |
+| Take a message off the transport, for a `State` | 53 ns | 2 |
+| and hand it to 1 more reader | 110 ns | 2 |
+| and to 10 | 340 ns | 2 |
+| and to 100 | 2.5 µs | 2 |
+
+## Development
+
+```sh
+# Check formatting and vet, race-test with coverage and then five more times,
+# and fail below 100% coverage.
+$ ./scripts/test.sh
+
+# Race-test more, when chasing something intermittent.
+$ THREEPIO_TEST_COUNT=50 ./scripts/test.sh
+
+# The same, in the container CI uses.
+$ docker buildx bake test
+```
+
+CI runs that container on `linux/amd64` and `linux/arm64`. The documents are part
+of the test: every block of Go is a passage of a file that is compiled and run,
+and what a diagram calls or a link leads to has to be there.
+
+## Reading further
+
+| | |
+|---|---|
+| [`docs/DESIGN.md`](docs/DESIGN.md) | how it is put together and why, which patterns are where, and what was decided against |
+| [`docs/EXTENSIBILITY.md`](docs/EXTENSIBILITY.md) | what can be added, what that touches, and how it was kept at that |
+| [`docs/DRIVERS.md`](docs/DRIVERS.md) | writing a driver, and layers in front of one |
+| [`CHANGELOG.md`](CHANGELOG.md) | what changed |
+
+## License
+
+MIT
