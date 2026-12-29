@@ -331,6 +331,11 @@ and with `Recover` once it is in place. The one before it may have ended while i
 the program the topic fails until it hears otherwise, and without this it would hear so from
 the next message, whenever that comes.
 
+A broker can also take the connection and refuse one subscription, since the program may not
+read that. Then `Fail` is for this one alone, and it hears no `Recover` until the broker
+takes it, on this connection or on a later one. Look up how the client library says so: some
+return no error to whoever subscribes, and tell a callback of the whole connection, later.
+
 The network in memory has no connection to lose, but behaves as if it had when a test
 asks for that. So this is what it comes to, once for each subscription:
 
@@ -434,6 +439,10 @@ test of its own for that:
   asked for those who were there when it was asked, and may not have heard of the others
   yet. That takes many who come and go while the connection does, such as in
   [`recover_test.go`](../examples/brokers/recover_test.go).
+- Calling `Recover` for one that the broker refuses, because the connection is back. NATS
+  lets a program know that only by the error handler of the connection, and that may run after
+  the answer that is to confirm the subscriptions. That takes a broker that refuses
+  something, such as in [`refused_test.go`](../examples/brokers/refused_test.go).
 - Numbering the requests from 1 again in every run. The answer to one of the last
   run then passes for that to another of this one, unless each run has answers
   sent to a name of its own.

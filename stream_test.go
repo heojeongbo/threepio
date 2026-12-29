@@ -483,6 +483,21 @@ func TestHooks(t *testing.T) {
 		send(t, right, reading{21})
 		x.Equal([]string{failing, again, failing, again}, said.all(), "a message that arrives says as much")
 	})
+	t.Run("a procedure is told from a topic of the same name", func(t *testing.T) {
+		x := require.New(t)
+		net := memory.NewNetwork(driver.JSON)
+		n := newNode(t, net.Driver())
+		var failing, recovered []threepio.Endpoint
+		n.Hooks.Failing = func(ep threepio.Endpoint, _ error) { failing = append(failing, ep) }
+		n.Hooks.Recovered = func(ep threepio.Endpoint) { recovered = append(recovered, ep) }
+		threepio.NewState(n, threepio.Topic[position]{Name: "valve"}, threepio.NeverStale)
+		threepio.Handle(n, threepio.Procedure[valveRequest, valveResponse]{Name: "valve"}, set)
+		open(t, n)
+		net.Interrupt()()
+		both := []threepio.Endpoint{{Name: "valve"}, {Name: "valve", Procedure: true}}
+		x.ElementsMatch(both, failing)
+		x.ElementsMatch(both, recovered)
+	})
 	t.Run("it works again when nothing is wrong any more", func(t *testing.T) {
 		x := require.New(t)
 		var said log

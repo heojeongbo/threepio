@@ -58,23 +58,25 @@ func DeclareSubscriber(d Driver, ep Endpoint, r Reading) (Receive, error) {
 	return s.DeclareSubscriber(ep, r)
 }
 
-// DeclareCaller declares ep on the [Caller] in d, and fails with
+// DeclareCaller declares ep on the [Caller] in d, as a procedure, and fails with
 // [errors.ErrUnsupported] if there is none.
 func DeclareCaller(d Driver, ep Endpoint) (Call, error) {
 	c, ok := Find[Caller](d)
 	if !ok {
 		return nil, unsupported("call")
 	}
+	ep.Procedure = true
 	return c.DeclareCaller(ep)
 }
 
-// DeclareServer declares ep on the [Server] in d, and fails with
+// DeclareServer declares ep on the [Server] in d, as a procedure, and fails with
 // [errors.ErrUnsupported] if there is none.
 func DeclareServer(d Driver, ep Endpoint, h Handler) error {
 	s, ok := Find[Server](d)
 	if !ok {
 		return unsupported("serve")
 	}
+	ep.Procedure = true
 	return s.DeclareServer(ep, h)
 }
 

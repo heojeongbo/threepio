@@ -22,6 +22,7 @@ var (
 	errPattern    = errors.New("a pattern stands for several names, and can only be read as a stream")
 	errEvery      = errors.New("only a topic that is read has a use for Every")
 	errNoLast     = errors.New("a procedure has no last message to keep, so it cannot be Retained")
+	errProcedure  = errors.New("it says that it is a procedure, and is declared as a topic")
 	errNilMessage = errors.New("there is no message")
 )
 
@@ -209,6 +210,14 @@ func (e *endpoint) unread() error {
 		return errEvery
 	}
 	return e.concrete()
+}
+
+// topic refuses what is a procedure, such as one that a hook was told of.
+func (e *endpoint) topic() error {
+	if e.ep.Procedure {
+		return errProcedure
+	}
+	return nil
 }
 
 // procedure refuses what only a topic can have.

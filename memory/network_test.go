@@ -99,6 +99,18 @@ func TestNetwork_Declare(t *testing.T) {
 		threepio.Handle(b, other, double)
 		x.ErrorContains(b.Open(t.Context()), `serve "greenhouse/valve/set": another program declares it as`)
 	})
+	t.Run("a name goes on standing for what it did when whoever declared it has left", func(t *testing.T) {
+		x := require.New(t)
+		net := memory.NewNetwork(driver.JSON)
+		a, b := threepio.New(net.Driver()), threepio.New(net.Driver())
+		defer b.Close()
+		threepio.NewPublisher(a, DoorState)
+		x.NoError(a.Close())
+		plain := DoorState
+		plain.Retained = false
+		x.ErrorContains(threepio.NewStream(b, plain).Err(), "another program declares it as")
+		x.NoError(threepio.NewStream(b, DoorState).Err())
+	})
 	t.Run("a pattern is no name, so each program may read it as it likes", func(t *testing.T) {
 		x := require.New(t)
 		net := memory.NewNetwork(driver.JSON)

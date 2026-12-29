@@ -11,11 +11,11 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
-	"maps"
 	"math"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/heojeongbo/threepio/driver"
@@ -29,7 +29,7 @@ type conn struct {
 
 	// These grow only before Open.
 	services []*service
-	calling  bool // the program calls something
+	inbox    *inbox // nil if the program calls nothing
 
 	connecting sync.WaitGroup // an Open that was given up may still be at it
 	nc         *nats.Conn     // nil until it has connected, or knows that it has to go on trying
@@ -37,16 +37,14 @@ type conn struct {
 	working    sync.WaitGroup // a goroutine for each request and each write, and one that asks
 
 	writing chan struct{} // taken to send, which whoever waits for it can give up
-	inbox   string        // what the subjects begin with that answers come on
-	calls   sync.Map      // a chan *nats.Msg for each call, by the subject of its answer
 
 	// mu guards the rest. It is held while those who listen are told of the connection, and
 	// not while a message is delivered.
 	mu        sync.Mutex
 	closed    bool
-	listeners map[listener]struct{}
-	link      *link // nil while there is no connection
-	why       error // there is none, as far as nats.go has said
+	listeners map[listener]string // and the subject that each has subscribed to
+	link      *link               // nil while there is no connection
+	why       error               // there is none, as far as nats.go has said
 }
 
 // listener is somebody who has subscribed, and is told whether that is of any use.
@@ -70,7 +68,8 @@ var (
 // New returns a driver that connects to the servers in url, separated by commas. Messages
 // travel as c encodes them. With opts the program says how it proves who it is, how long to
 // wait between two attempts to connect, and the like. What nats.go does without a
-// connection, and whom it tells of that, is for the driver to set.
+// connection, and whom it tells of that, is for the driver to set. The [nats.ErrorHandler] is
+// the program's, and hears of everything that the driver does.
 func New(url string, c driver.Codec, opts ...nats.Option) driver.Driver {
 	return &conn{
 		url:       url,
@@ -78,7 +77,7 @@ func New(url string, c driver.Codec, opts ...nats.Option) driver.Driver {
 		opts:      opts,
 		gone:      make(chan struct{}),
 		writing:   make(chan struct{}, 1),
-		listeners: map[listener]struct{}{},
+		listeners: map[listener]string{},
 	}
 }
 
@@ -106,15 +105,21 @@ func (c *conn) connect() (err error) {
 	if err != nil {
 		return err
 	}
+	tell := c.nc.ErrorHandler() // that of the program, or one of nats.go that prints it
+	c.nc.SetErrorHandler(func(nc *nats.Conn, sub *nats.Subscription, err error) {
+		if isRefusal(err) {
+			c.refused(err)
+		}
+		tell(nc, sub, err)
+	})
 	var errs []error
 	for _, s := range c.services {
-		_, err := c.nc.QueueSubscribe(s.subject, "servers", func(m *nats.Msg) { c.handle(s, m) })
+		_, err := c.subscribe(s, s.subject, "servers", func(m *nats.Msg) { c.handle(s, m) })
 		errs = append(errs, err)
-		c.join(s)
 	}
-	if c.calling {
-		c.inbox = c.nc.NewInbox() + "." // of this run, so that no answer to an earlier one arrives
-		_, err := c.nc.Subscribe(c.inbox+"*", c.answered)
+	if c.inbox != nil {
+		c.inbox.subject = c.nc.NewInbox() + "."
+		_, err := c.subscribe(c.inbox, c.inbox.subject+"*", "", c.inbox.receive)
 		errs = append(errs, err)
 	}
 	if c.nc.IsConnected() {
@@ -160,9 +165,19 @@ func (c *conn) Close() error {
 // link is a connection, from when nats.go says that there is one until it says that there is
 // none.
 type link struct {
-	nc      *nats.Conn
-	waiting []listener // who has yet to hear that the server knows of them
-	asking  bool       // it is being asked for those who came before
+	nc *nats.Conn
+
+	// pending are those who have yet to hear whether the server has taken their subscription,
+	// and whether it is being asked for them, which asking says of any.
+	pending map[listener]bool
+	asking  bool
+
+	// heard is what the server refused last, as far as nats.go has passed that on, and until is
+	// what it has yet to pass on before what the server has answered counts.
+	heard, until error
+
+	// unsure says that the server has refused somebody, and not whom.
+	unsure bool
 }
 
 // apart tells whoever listens that there is no connection, and why.
@@ -179,35 +194,60 @@ func (c *conn) apart(_ *nats.Conn, err error) {
 func (c *conn) together(nc *nats.Conn) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.link, c.why = &link{nc: nc, waiting: slices.Collect(maps.Keys(c.listeners))}, nil
+	c.link, c.why = &link{nc: nc, pending: make(map[listener]bool, len(c.listeners))}, nil
+	for l := range c.listeners {
+		c.link.pending[l] = false
+	}
 	c.ask()
 }
 
-// join adds l to them, once it has subscribed.
-func (c *conn) join(l listener) {
+// subscribe has f called with what arrives on subject, by one member of the queue if there is
+// one, and l told whether anything does. mu is held before the server can hear of it, so that
+// nobody is refused who is not known yet.
+func (c *conn) subscribe(l listener, subject, queue string, f nats.MsgHandler) (*nats.Subscription, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.listeners[l] = struct{}{}
+	sub, err := c.nc.QueueSubscribe(subject, queue, f)
+	if err != nil {
+		return nil, err
+	}
+	c.listeners[l] = subject
 	switch {
 	case !c.nc.IsConnected():
 		l.Fail(cmp.Or(c.why, nats.ErrDisconnected))
 	case c.link != nil:
-		c.link.waiting = append(c.link.waiting, l)
+		c.link.pending[l] = false
 		c.ask()
 	} // otherwise nats.go is about to call together
+	return sub, nil
+}
+
+// leave has l told nothing more, and nothing hold on to it.
+func (c *conn) leave(l listener) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.listeners, l)
+	if c.link != nil {
+		delete(c.link.pending, l)
+	}
 }
 
 // ask tells those who wait that the server knows of them, once it does. It reads one thing
 // after another, so when it answers a flush it knows of whoever subscribed before that, and
 // of nobody who has since. They wait for the next one, which is for all of them: however many
 // come and go, the server is asked one thing at a time. mu is held.
+//
+// Whom it refuses it says before it answers. But nats.go passes that on from one goroutine and
+// the answer from another, so this one may have to wait for the other.
 func (c *conn) ask() {
 	k := c.link
-	if k.asking || len(k.waiting) == 0 {
+	if k.asking || k.unsure || len(k.pending) == 0 {
 		return
 	}
-	asked := k.waiting
-	k.asking, k.waiting = true, nil
+	k.asking = true
+	for l := range k.pending {
+		k.pending[l] = true
+	}
 	c.working.Go(func() {
 		err := k.nc.FlushTimeout(math.MaxInt64) // or until the connection is lost
 		c.mu.Lock()
@@ -215,12 +255,71 @@ func (c *conn) ask() {
 		if err != nil || c.link != k {
 			return // it is lost, and once there is another one they are all told of that
 		}
-		for _, l := range asked {
+		if last := k.nc.LastError(); isRefusal(last) && last != k.heard {
+			k.until = last
+			return
+		}
+		c.confirm()
+	})
+}
+
+// confirm tells those whom the server was asked for that it knows of them, and asks for the
+// others. mu is held.
+func (c *conn) confirm() {
+	k := c.link
+	for l, asked := range k.pending {
+		if asked {
+			delete(k.pending, l)
 			l.Recover()
 		}
-		k.asking = false
-		c.ask()
-	})
+	}
+	k.asking, k.until = false, nil
+	c.ask()
+}
+
+// refused tells those whom the server refuses, as err says. They stay subscribed, for nats.go
+// to try again on the next connection.
+func (c *conn) refused(err error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	k := c.link
+	if k == nil {
+		return
+	}
+	if errors.Is(err, nats.ErrMaxSubscriptionsExceeded) {
+		// It does not say whom. So it is any of those who have not been told that it works, and
+		// nobody is any more on this connection.
+		k.unsure = true
+		for l := range k.pending {
+			l.Fail(err)
+		}
+		clear(k.pending)
+	}
+	subject := unreadable(err)
+	for l, s := range c.listeners {
+		if s == subject {
+			delete(k.pending, l)
+			l.Fail(err)
+		}
+	}
+	k.heard = err
+	if k.until == err {
+		c.confirm()
+	}
+}
+
+// isRefusal reports whether err says that the server refuses something, and leaves the
+// connection.
+func isRefusal(err error) bool {
+	return errors.Is(err, nats.ErrPermissionViolation) || errors.Is(err, nats.ErrMaxSubscriptionsExceeded)
+}
+
+// unreadable returns the subject that the program may not read, if that is what err says.
+// nats.go has it nowhere but in the text.
+func unreadable(err error) (subject string) {
+	_, said, _ := strings.Cut(err.Error(), "Subscription to ")
+	_, _ = fmt.Sscanf(said, "%q", &subject)
+	return subject
 }
 
 // NATS has one kind of name for everything. So the driver has requests travel on subjects
@@ -350,7 +449,7 @@ func (c *conn) DeclareSubscriber(ep driver.Endpoint, _ driver.Reading) (driver.R
 	}
 	return func(s driver.Sink) (stop func() error, err error) {
 		r := &reader{Sink: s}
-		sub, err := c.nc.Subscribe(subject, func(m *nats.Msg) {
+		sub, err := c.subscribe(r, subject, "", func(m *nats.Msg) {
 			if !reserved(m.Subject) { // which a pattern can match as well
 				r.Deliver(c.message(m))
 			}
@@ -358,17 +457,38 @@ func (c *conn) DeclareSubscriber(ep driver.Endpoint, _ driver.Reading) (driver.R
 		if err != nil {
 			return nil, err
 		}
-		c.join(r)
 		return func() error {
-			c.mu.Lock()
-			delete(c.listeners, r)
-			c.mu.Unlock()
+			c.leave(r)
 			err := sub.Unsubscribe()
 			r.stop() // which nats.go does not wait for
 			return err
 		}, nil
 	}, nil
 }
+
+// inbox is a listener for the answers to what the program calls.
+type inbox struct {
+	subject string                // what theirs begin with, of this run, so that none to an earlier one arrives
+	calls   sync.Map              // a chan *nats.Msg for each call, by the subject of its answer
+	refused atomic.Pointer[error] // why no answer can arrive
+}
+
+// receive hands an answer to whoever waits for it.
+func (i *inbox) receive(m *nats.Msg) {
+	if answer, ok := i.calls.LoadAndDelete(m.Subject); ok {
+		answer.(chan *nats.Msg) <- m // which has room for it
+	}
+}
+
+// Fail has nobody call any more if the server lets no answer in. No other err says that: without
+// a connection no request leaves either, and one too many can be somebody else.
+func (i *inbox) Fail(err error) {
+	if errors.Is(err, nats.ErrPermissionViolation) {
+		i.refused.Store(&err)
+	}
+}
+
+func (i *inbox) Recover() { i.refused.Store(nil) }
 
 // An answer that is an error says so in a header, and has the text for its data.
 const outcome, refused = "Outcome", "refused"
@@ -379,15 +499,20 @@ func (c *conn) DeclareCaller(ep driver.Endpoint) (driver.Call, error) {
 	if err != nil {
 		return nil, err
 	}
-	c.calling = true
+	if c.inbox == nil {
+		c.inbox = &inbox{}
+	}
 	return func(ctx context.Context, req any) (driver.Message, error) {
 		data, err := c.codec.Marshal(req)
 		if err != nil {
 			return nil, driver.NotSent(fmt.Errorf("encode the request: %w", err))
 		}
-		reply, answer := c.inbox+rand.Text(), make(chan *nats.Msg, 1)
-		c.calls.Store(reply, answer)
-		defer c.calls.Delete(reply)
+		if why := c.inbox.refused.Load(); why != nil {
+			return nil, driver.NotSent(fmt.Errorf("no answer could arrive: %w", *why))
+		}
+		reply, answer := c.inbox.subject+rand.Text(), make(chan *nats.Msg, 1)
+		c.inbox.calls.Store(reply, answer)
+		defer c.inbox.calls.Delete(reply)
 		if err := c.publish(ctx, &nats.Msg{Subject: requests + subject, Reply: reply, Data: data}); err != nil {
 			return nil, err
 		}
@@ -404,13 +529,6 @@ func (c *conn) DeclareCaller(ep driver.Endpoint) (driver.Call, error) {
 			return c.message(m), nil
 		}
 	}, nil
-}
-
-// answered hands an answer to whoever waits for it.
-func (c *conn) answered(m *nats.Msg) {
-	if answer, ok := c.calls.LoadAndDelete(m.Subject); ok {
-		answer.(chan *nats.Msg) <- m // which has room for it
-	}
 }
 
 // DeclareServer implements [driver.Server].

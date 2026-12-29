@@ -117,7 +117,8 @@ func (p phase) usable() error {
 // that where it is declared, and nobody waits for it.
 //
 // A topic that a pattern has found counts as an endpoint of its own when its messages
-// cannot be decoded, so what is wrong with one is not said of the others.
+// cannot be decoded, so what is wrong with one is not said of the others. A topic and a
+// procedure of the same name are two as well, and Endpoint.Procedure says which it is.
 type Hooks struct {
 	// Unavailable is called once for each endpoint the program has to do
 	// without: by Open for an [Optional] one that cannot be used, whatever else
@@ -126,10 +127,10 @@ type Hooks struct {
 
 	// Failing is called when an endpoint starts to fail: its messages or
 	// requests cannot be decoded, the transport reports an error receiving them,
-	// such as a lost connection, its handler returns one, or an answer does not get
-	// out. It is not called again for that endpoint until it has recovered, so what
-	// fails a hundred times a second is said once. What ends because the node
-	// closes has not failed.
+	// such as a lost connection or a broker that lets this program have none, its
+	// handler returns one, or an answer does not get out. It is not called again for
+	// that endpoint until it has recovered, so what fails a hundred times a second is
+	// said once. What ends because the node closes has not failed.
 	Failing func(ep Endpoint, err error)
 
 	// Recovered is called when an endpoint that Failing was called for works again:

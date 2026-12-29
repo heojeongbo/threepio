@@ -1,6 +1,7 @@
 package threepio
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"math"
@@ -51,7 +52,7 @@ func NewState[T any](n *Node, t Topic[T], staleAfter time.Duration, opts ...Opti
 		case f.ep.Retained && staleAfter != NeverStale:
 			return errRetained
 		}
-		return f.concrete()
+		return cmp.Or(f.topic(), f.concrete())
 	})
 	return &State[T]{endpoint: f.endpoint, f: f, staleAfter: staleAfter}
 }

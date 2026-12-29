@@ -38,6 +38,10 @@ import (
 // Both ends of a topic have to declare the same [driver.Endpoint], and a
 // procedure can be served by one driver at a time. On many transports getting that
 // wrong ends in silence. Here it is refused, so that a test finds it.
+//
+// What a name stands for is settled by whoever declares it first, and for as long as there
+// is the network: a contract does not end with one of the programs that keep to it. So tests
+// that have nothing to do with each other have a network each.
 type Network struct {
 	codec driver.Codec
 

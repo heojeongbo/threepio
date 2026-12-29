@@ -25,8 +25,9 @@ the broker, and starts that again with nothing of what it knew.
 [`TestStandstill`](brokers_test.go) and [`TestShortStandstill`](brokers_test.go) pause it,
 which is a network that takes nothing any more without anybody being told.
 [`TestRecover`](recover_test.go) has thousands of subscriptions come and go while the
-connection is lost again and again, and holds the driver to what it says to each of them. CI
-runs all of this.
+connection is lost again and again, and holds the driver to what it says to each of them.
+[`TestRefused`](refused_test.go) has the broker refuse some of what the program reads and
+serves, and later allow it. CI runs all of this.
 
 Each broker has a container of its own, on a free port of 127.0.0.1. If a run is broken off
 they stay, and `docker rm -f $(docker ps -aq --filter label=threepio)` removes them.
@@ -40,7 +41,7 @@ they stay, and `docker rm -f $(docker ps -aq --filter label=threepio)` removes t
 | `Retained` | a retained message, which the driver sends again on every connection | refused |
 | The procedure `house/valve` | the topic `requests/house/valve`, read by a shared subscription. A request has a response topic, which begins with `answers/`, and correlation data | the subject `requests.house.valve`, read by a queue group. A request has a reply subject, which begins with `_INBOX` |
 | An error of the handler | an answer that has it as text, with the user property `outcome: refused` | an answer that has it as text, with the header `Outcome: refused` |
-| A procedure nobody serves | `ErrNoAnswer`, once the caller gives up | `ErrNotSent`, at once, unless [somebody reads everything](#limits) |
+| A procedure nobody serves | `ErrNoAnswer`, once the caller gives up | `ErrNotSent`, at once, unless [somebody reads the subject](#limits) that the request goes to |
 | Names that are refused | with a `+`, a `#` or a NUL, not in UTF-8, or beginning with `$` | with a `.`, a `*`, a `>` or a space, with an empty part, or beginning with `$` |
 | and for a topic | beginning with `requests/` or `answers/` | beginning with `requests/` or `_INBOX` |
 
@@ -71,6 +72,12 @@ itself:
   a flush. That goes for each one that starts later as well, and one that starts while the
   server is being asked waits for the next answer. However many come and go, there is one
   question at a time.
+- **It takes the connection and refuses a subscription.** The program may not read that, or
+  there are too many. An MQTT broker says so in its answer to the subscription. A NATS server
+  says so before it answers the flush, but nats.go passes that on from a goroutine of its own,
+  to the error handler of the connection, with the subject in the text and nowhere else. So the
+  driver has a handler in front of that of the program. It has whoever reads the subject fail,
+  and `Recover` waits until it has heard of everything that the server refused before its answer.
 - **It sends a retained message to a subscription once.** So the driver keeps the last one of
   each topic for whoever else in the program comes to read it, for as long as anybody does.
 - **It says that a request has failed that somebody may be at.** That is what nats.go means
@@ -84,9 +91,25 @@ itself:
 - The pattern `{all...}` receives neither requests nor answers, but the broker sends them all
   the same, and the driver drops them. With a `nats.CustomInboxPrefix` that does not begin
   with `_INBOX`, it takes the answers for messages.
-- As long as anybody reads `{all...}`, a NATS server has somebody to send each request to, and
-  does not say that nobody serves the procedure. Then such a call ends as it does over MQTT,
-  with `ErrNoAnswer` once the caller gives up. Nobody knows more: the request was sent.
+- A NATS server says that nobody serves a procedure if nobody reads the subject of the
+  request. Whoever does may be no server of it: a pattern that begins with a word, such as
+  `{all...}` or `{site}/house/valve`, matches `requests/house/valve` as well, in any program
+  on that server. As long as somebody reads one, such a call ends as it does over MQTT, with
+  `ErrNoAnswer` once the caller gives up. Nobody knows more: the request was sent.
+- What a broker refuses, the driver asks for again on the next connection, and over MQTT also
+  whenever the program begins or ends another subscription. If it is allowed while the program
+  is connected, the endpoint goes on failing until then.
+- Not all that a program may not read is refused. A NATS server leaves out a subject that is
+  denied within a pattern that is allowed. Mosquitto with an `acl_file` takes every
+  subscription, and leaves out what the program may not have. Nobody is told, so the endpoint
+  is not said to fail.
+- A NATS server that refuses a subscription because the program has as many as its
+  `max_subscriptions` allows does not say which. So all that it has not answered for by then
+  are said to fail, and the driver says of none that it works until there is another
+  connection.
+- What a program may not send is lost, and `Send` returns nothing. A NATS server says so to
+  the `nats.ErrorHandler` of the program, and Mosquitto says nothing, since there is no answer
+  to a message at QoS 0. Such a call ends with `ErrNoAnswer`.
 - In a cluster of NATS servers, the one that a program is connected to confirms a
   subscription. The others hear of it a moment later, and what is sent to one of them before
   that is lost.
@@ -113,5 +136,3 @@ itself:
 - MQTT takes a retained message of no bytes for the wish to have none kept, so one is refused.
   One that is larger than the broker takes is refused as well. If it is sent before the first
   connection nobody knows that yet, and the driver drops it when it does.
-- That a program may not read a subject, a NATS server says to its `nats.ErrorHandler` only.
-  The endpoint is not said to fail.

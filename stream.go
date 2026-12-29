@@ -16,7 +16,7 @@ type Stream[T any] struct {
 // which room it was. It takes a driver that can find such topics.
 func NewStream[T any](n *Node, t Topic[T], opts ...Option) *Stream[T] {
 	f := newFeed(n, t, false, opts)
-	f.declare(func() error { return nil })
+	f.declare(f.topic)
 	return &Stream[T]{endpoint: f.endpoint, f: f}
 }
 

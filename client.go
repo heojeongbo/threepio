@@ -24,6 +24,7 @@ type Client[Req, Res any] struct {
 // The timeout is not optional because the caller's context often has none, and
 // on many transports a procedure nobody serves is not an error but silence.
 func NewClient[Req, Res any](n *Node, p Procedure[Req, Res], timeout time.Duration, opts ...Option) *Client[Req, Res] {
+	p.Procedure = true
 	c := &Client[Req, Res]{endpoint: newEndpoint(n, "call", Endpoint(p), opts), timeout: timeout}
 	c.declare(func() error {
 		if timeout <= 0 {

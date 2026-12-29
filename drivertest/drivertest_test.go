@@ -2496,7 +2496,7 @@ func TestSuite_NeverOpened(t *testing.T) {
 			var declared atomic.Bool
 			s := correct().with(faulty.Driver{
 				OnDeclare: func(ep *driver.Endpoint) error {
-					declared.Store(*ep == c.declares)
+					declared.Store(ep.Name == c.declares.Name)
 					return nil
 				},
 				OnClose: func(next func() error) error {

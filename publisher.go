@@ -1,6 +1,7 @@
 package threepio
 
 import (
+	"cmp"
 	"context"
 	"errors"
 
@@ -16,7 +17,7 @@ type Publisher[T any] struct {
 // NewPublisher declares that the program sends on t.
 func NewPublisher[T any](n *Node, t Topic[T], opts ...Option) *Publisher[T] {
 	p := &Publisher[T]{endpoint: newEndpoint(n, "publish", Endpoint(t), opts)}
-	p.declare(p.unread, func() (err error) {
+	p.declare(func() error { return cmp.Or(p.topic(), p.unread()) }, func() (err error) {
 		p.publish, err = driver.DeclarePublisher(n.d, p.ep)
 		return err
 	})

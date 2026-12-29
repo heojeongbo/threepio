@@ -40,19 +40,20 @@ func TestMux_Conforms(t *testing.T) {
 }
 
 func TestMux(t *testing.T) {
+	// named returns a transport that tells used what is declared on it.
+	named := func(used *log, name string) driver.Driver {
+		return faulty.Driver{OnDeclare: func(ep *driver.Endpoint) error {
+			used.say(name + " " + ep.Name)
+			return nil
+		}}.On(memory.NewNetwork(driver.JSON).Driver())
+	}
 	t.Run("an endpoint belongs to the first route that matches it, or to the fallback", func(t *testing.T) {
 		x := require.New(t)
 		var used log
-		named := func(name string) driver.Driver {
-			return faulty.Driver{OnDeclare: func(ep *driver.Endpoint) error {
-				used.add(*ep, errors.New(name+" "+ep.Name))
-				return nil
-			}}.On(memory.NewNetwork(driver.JSON).Driver())
-		}
-		n := newNode(t, threepio.Mux(named("fallback"),
-			threepio.Route{Match: isValve, Driver: named("first")},
-			threepio.Route{Match: isValve, Driver: named("second")},
-			threepio.Route{Match: func(ep threepio.Endpoint) bool { return ep.Retained }, Driver: named("third")},
+		n := newNode(t, threepio.Mux(named(&used, "fallback"),
+			threepio.Route{Match: isValve, Driver: named(&used, "first")},
+			threepio.Route{Match: isValve, Driver: named(&used, "second")},
+			threepio.Route{Match: func(ep threepio.Endpoint) bool { return ep.Retained }, Driver: named(&used, "third")},
 		))
 		threepio.NewPublisher(n, temperature)
 		threepio.NewStream(n, door)
@@ -64,6 +65,21 @@ func TestMux(t *testing.T) {
 			"first greenhouse/valve/set",
 			"first greenhouse/valve/set",
 		}, used.all())
+	})
+	t.Run("a procedure can go another way than a topic of the same name", func(t *testing.T) {
+		var used log
+		d := threepio.Mux(named(&used, "topics"), threepio.Route{
+			Match:  func(ep threepio.Endpoint) bool { return ep.Procedure },
+			Driver: named(&used, "procedures"),
+		})
+		n := newNode(t, d)
+		valve := threepio.Topic[position]{Name: "valve"}
+		setValve := threepio.Procedure[valveRequest, valveResponse]{Name: "valve"}
+		threepio.NewPublisher(n, valve)
+		threepio.NewStream(n, valve)
+		threepio.NewClient(n, setValve, time.Second)
+		threepio.Handle(n, setValve, set)
+		require.Equal(t, []string{"topics valve", "topics valve", "procedures valve", "procedures valve"}, used.all())
 	})
 	t.Run("what the one it belongs to cannot do is refused, as without the other", func(t *testing.T) {
 		x := require.New(t)

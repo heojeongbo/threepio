@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/heojeongbo/threepio/driver"
+	"github.com/heojeongbo/threepio/internal/faulty"
 )
 
 func TestNotSent(t *testing.T) {
@@ -174,7 +175,9 @@ func TestDeclare(t *testing.T) {
 	for op, f := range declare {
 		t.Run(op, func(t *testing.T) {
 			x := require.New(t)
-			x.NoError(f(bus{}))
+			var told driver.Endpoint
+			x.NoError(f(faulty.Driver{OnDeclare: func(ep *driver.Endpoint) error { told = *ep; return nil }}.On(bus{})))
+			x.Equal(driver.Endpoint{Procedure: op == "call" || op == "serve"}, told)
 
 			err := f(line{})
 			x.ErrorIs(err, errors.ErrUnsupported)

@@ -263,6 +263,9 @@ func (d *mqtt) ask(ctx context.Context, s *subscription) error {
 		Properties:    &paho.SubscribeProperties{SubscriptionIdentifier: &s.id},
 		Subscriptions: []paho.SubscribeOptions{s.options},
 	})
+	if err != nil && ack != nil {
+		err = fmt.Errorf("the broker refuses it: %s", cmp.Or(ack.Properties.ReasonString, ack.Packet().Reason(0)))
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	switch {

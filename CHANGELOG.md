@@ -1,5 +1,32 @@
 # Changelog
 
+## v0.5.0 — 2026-12-29
+
+A driver needs no change, and a program none unless it compares all of an `Endpoint` it is
+told of, and not only the name.
+
+New:
+
+- `Endpoint.Procedure` says that an endpoint is a procedure. A topic can have the same name,
+  and the hooks, `Route.Match` and a layer were told of the two alike. It also lets a program
+  have its calls on one transport and its topics on another, whatever they are called. The
+  package sets it, so what they are given for a procedure is no longer equal to what the
+  program has declared. A topic that says so is in the error of `Open`.
+
+Fixed:
+
+- In `examples/brokers`, the NATS driver never said that the server refuses a subscription or a
+  procedure, and said that it works when a lost connection was back. Now the one that is
+  refused fails, with what the server says, until the server takes it on a later connection.
+  The others go on as before. A call whose answer the server would not let in is `ErrNotSent`.
+- That driver held on to subscriptions that had ended until the server had answered for them,
+  or for as long as it did not answer.
+- The MQTT driver in there says why the broker refuses a subscription, and not only that.
+
+In the documents: that `memory.Network` holds everybody to what a name was first declared as
+for as long as there is the network, which patterns keep a NATS server from saying that nobody
+serves a procedure, and what a broker leaves out or loses without telling anybody.
+
 ## v0.4.0 — 2026-12-29
 
 A program needs no change, and a driver none to compile. But package `driver` asks for two

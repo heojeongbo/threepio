@@ -142,7 +142,9 @@ moved := func(ep threepio.Endpoint) bool { return ep.Name == greenhouse.SetValve
 n := threepio.New(threepio.Mux(older.Driver(), threepio.Route{Match: moved, Driver: newer.Driver()}))
 ```
 
-An endpoint is on one of the two and never on both, so nothing is done twice.
+An endpoint is on one of the two and never on both, so nothing is done twice. A topic can
+have the same name as a procedure, and `ep.Procedure` tells them apart. With nothing but
+that in the function, all calls move and all topics stay.
 
 ## Asking transports for something new
 
@@ -168,7 +170,7 @@ For whoever changes the package and does not want to break those who use it:
 
 | | may get | since |
 |---|---|---|
-| `Endpoint`, `Reading`, `Hooks`, `Route`, `drivertest.Suite` | a field that means what held before when it is left out | nobody has to mention it |
+| `Endpoint`, `Reading`, `Hooks`, `Route`, `drivertest.Suite` | a field that means what held before when it is left out, as `Endpoint` got `Procedure` | nobody has to mention it |
 | `NewState` and the others that declare | an `Option` | the calls that are there stay as they are |
 | `Sink`, `Handler` | a method, as they got `Recover` | drivers call them, and a layer that changes one embeds it |
 | `Driver`, `Publisher`, `Subscriber`, `Caller`, `Server`, `Message`, `Codec` | nothing, but another interface next to them | others implement them, and none would compile |

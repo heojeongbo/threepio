@@ -69,6 +69,8 @@
 //     [Sink.Recover] and [Handler.Recover] when there is one. A program that only
 //     waits hears of either in no other way. A subscription that starts later is told
 //     as well.
+//   - Say so of a subscription or a procedure that a broker refuses, and of no other. That
+//     one goes on failing for as long as it is refused, whatever becomes of the connection.
 //   - Keep the last message of a retained topic across it too. [Send] takes one
 //     while there is no connection, a broker that has forgotten it is given it
 //     again, and a subscription that missed it hears it. A program sends one
@@ -104,6 +106,12 @@ type Endpoint struct {
 	// Which message is the last one of several publishers, and whether it
 	// outlives the program that sent it, is not the same on every transport.
 	Retained bool
+
+	// Procedure says that it is a procedure and not a topic, which can have the same name. It
+	// is for whoever is told of an endpoint, such as a hook or a layer, and not for whoever
+	// declares one: package threepio sets it, as do [DeclareCaller] and [DeclareServer], and
+	// refuses a topic that says so.
+	Procedure bool
 }
 
 // Reading is what a program needs of a topic it reads.
@@ -175,8 +183,9 @@ type Sink interface {
 	// driver may reuse whatever m reads from.
 	Deliver(m Message)
 
-	// Fail reports that receiving has gone wrong. The subscription lives on, and
-	// the next Deliver says that it works again.
+	// Fail reports that receiving has gone wrong, such as when the connection is lost or a
+	// broker refuses the subscription. It lives on, and the next Deliver says that it works
+	// again.
 	Fail(err error)
 
 	// Recover reports the same without a message, which may be long in coming: what

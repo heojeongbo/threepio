@@ -151,7 +151,8 @@ n.Hooks = threepio.Hooks{
 
 It is said once that an endpoint has begun to fail, however often it does, and once
 that it works again. Of a pattern that is said for each topic by its own name, so one
-broken sender among many is named and does not drown out the rest. `Unavailable` names
+broken sender among many is named and does not drown out the rest. A topic and a procedure
+can have the same name, and `ep.Procedure` says which of them it is. `Unavailable` names
 what is `Optional` and not there. Once `Close` has returned, none of them is called any
 more, unless the program declares something after it has begun to close. That is enough
 for a log or a gauge. To see every message, put

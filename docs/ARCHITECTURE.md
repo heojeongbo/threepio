@@ -320,12 +320,14 @@ newest message is behind an atomic pointer.
 | `Every` | for each topic with a message in the last period, when the next is due and one message at most | the period is over, or nobody reads it |
 | an endpoint that fails | the error | it works again |
 | a pattern, if a hook wants to hear of it | the name and the error of each topic whose last message could not be decoded | that works again, or `Close` |
-| `memory.Network` | the last message of each retained topic, as a broker does | nobody has the network any more |
+| `memory.Network` | the last message of each retained topic, as a broker does, and what each name was first declared as | nobody has the network any more |
 
-None of that grows with how many messages there have been. With how many names there are
-only a retained pattern grows, because whoever subscribes next is to hear the last
-message of each, and one that keeps finding topics it cannot decode. And whatever a
-program still holds a pointer to stays, as everywhere.
+None of that grows with how many messages there have been. Three things grow with how many
+names there are: a retained pattern, because whoever subscribes next is to hear the last
+message of each, a pattern that keeps finding topics it cannot decode, and the network in
+memory. That one holds everybody to what a name was first declared as, even once whoever
+did so has closed. So tests that have nothing to do with each other have a network each. And
+whatever a program still holds a pointer to stays, as everywhere.
 
 ## Who sees to what
 
@@ -349,6 +351,7 @@ Each has a test here, or a check in `drivertest` that every driver runs:
 | a subscription outlives a connection | the driver | [a lost connection ends no subscription and delays no message](../drivertest/drivertest.go) |
 | so does the last message of a retained topic | the driver | [a retained topic keeps its last message through a lost connection](../drivertest/drivertest.go) |
 | a program hears that something fails, and that it is over, once each | the driver, which says so, and `endpoint`, which passes it on | [a driver that says that the connection is lost also says when it is back](../drivertest/drivertest.go), [a subscription that starts later is told whether there is a connection](../drivertest/drivertest.go), [`TestHooks`](../stream_test.go), [`TestHandle_Hooks`](../server_test.go) |
+| what a broker refuses to a program is said to fail, and nothing else is | the driver | [`TestRefused`](../examples/brokers/refused_test.go), for the two that are there. The suite has no way to have a broker refuse something |
 | nothing is lost by `Close`, and nothing runs after it, hooks included | the driver, and `Node`, which waits | [what Send has taken arrives although the driver closes](../drivertest/drivertest.go), [what was answered arrives although the driver closes](../drivertest/drivertest.go), [`TestNode_Close`](../node_test.go) |
 
 The checks are tested as well: for each there is a driver that is broken on purpose,

@@ -35,10 +35,12 @@ type (
 // broker is a kind of broker, and once it has been started, one of that kind.
 type broker struct {
 	image   string
+	config  string   // what it reads from /broker.conf when it starts
 	command []string // what starts it in there
 	port    string
 	hello   string // what has it answer, unless it speaks first
 	retains bool   // keeps the last message of a topic
+	missed  bool   // says so if nobody serves a procedure
 	program func(b broker) driver.Driver
 	codec   driver.Codec
 	name    string        // of its container
@@ -51,7 +53,8 @@ var programs atomic.Int32
 var brokers = map[string]broker{
 	"MQTT": {
 		image:   "eclipse-mosquitto:2.1.4-alpine",
-		command: []string{"mosquitto", "-c", "/mosquitto-no-auth.conf"},
+		config:  "listener 1883\nallow_anonymous true\n",
+		command: []string{"mosquitto", "-c", "/broker.conf"},
 		port:    "1883",
 		hello:   "\x10\x0d\x00\x04MQTT\x05\x02\x00\x05\x00\x00\x00", // a CONNECT
 		retains: true,
@@ -67,8 +70,9 @@ var brokers = map[string]broker{
 	},
 	"NATS": {
 		image:   "nats:2.15.4-alpine",
-		command: []string{"nats-server"},
+		command: []string{"nats-server", "-c", "/broker.conf"},
 		port:    "4222",
+		missed:  true,
 		codec:   driver.JSON,
 		program: func(b broker) driver.Driver {
 			opts := []nats.Option{nats.ReconnectWait(10 * time.Millisecond), nats.ReconnectJitter(5*time.Millisecond, 0)}
@@ -88,7 +92,7 @@ func onEach(t *testing.T, f func(t *testing.T, b broker)) {
 			t.Parallel()
 			b.name = docker(t, append([]string{
 				"run", "-d", "--label", "threepio", "-p", "127.0.0.1::" + b.port, b.image,
-				"sh", "-c", `while :; do test -e /tmp/down || "$@"; sleep 0.01; done`, "sh",
+				"sh", "-c", `printf %s "$0" >/broker.conf; while :; do test -e /tmp/down || "$@"; sleep 0.01; done`, b.config,
 			}, b.command...)...)
 			t.Cleanup(func() { docker(t, "rm", "-f", "-v", b.name) })
 			b.address = docker(t, "port", b.name, b.port)
@@ -359,11 +363,10 @@ func TestDetails(t *testing.T) {
 			}
 		})
 
-		// To a broker, requests and answers are messages like any other. And whoever reads all
-		// there is might be somebody who serves a procedure, so it does not say that nobody does.
+		// To a broker, requests and answers are messages like any other.
 		t.Run("a pattern of all topics is neither requests nor answers", func(t *testing.T) {
 			valve := threepio.Procedure[reading, reading]{Name: "greenhouse/valve"}
-			var asks, asksNobody *threepio.Client[reading, reading]
+			var asks *threepio.Client[reading, reading]
 			var door *threepio.Publisher[reading]
 			var everything *threepio.Stream[reading]
 			b.node(t, func(n *threepio.Node) {
@@ -372,7 +375,6 @@ func TestDetails(t *testing.T) {
 			})
 			b.node(t, func(n *threepio.Node) {
 				asks = threepio.NewClient(n, valve, 10*time.Second)
-				asksNobody = threepio.NewClient(n, threepio.Procedure[reading, reading]{Name: "greenhouse/roof"}, 500*time.Millisecond)
 				door = threepio.NewPublisher(n, threepio.Topic[reading]{Name: "greenhouse/door"})
 			})
 			sub, err := everything.Subscribe(100)
@@ -384,11 +386,39 @@ func TestDetails(t *testing.T) {
 			}, 10*time.Second, 10*time.Millisecond)
 			_, err = asks.Call(t.Context(), &reading{1})
 			require.NoError(t, err)
-			_, err = asksNobody.Call(t.Context(), &reading{1})
-			require.ErrorIs(t, err, threepio.ErrNoAnswer)
 			require.NoError(t, door.Send(t.Context(), &reading{2}))
 			for m := next(t, sub); m.Value.N != 2; m = next(t, sub) {
 				require.Equal(t, "greenhouse/door", m.Name)
+			}
+		})
+
+		// A NATS server says that nobody serves a procedure. But to it, whoever reads a subject
+		// that requests travel on might be somebody who does.
+		t.Run("a pattern can hide that nobody serves a procedure", func(t *testing.T) {
+			hides := map[string]bool{"{all...}": true, "{site}/greenhouse/roof": true, "greenhouse/{part}": false}
+			streams := map[string]*threepio.Stream[reading]{}
+			var asks *threepio.Client[reading, reading]
+			b.node(t, func(n *threepio.Node) {
+				asks = threepio.NewClient(n, threepio.Procedure[reading, reading]{Name: "greenhouse/roof"}, 300*time.Millisecond)
+				for pattern := range hides {
+					streams[pattern] = threepio.NewStream(n, threepio.Topic[reading]{Name: pattern})
+				}
+			})
+			ends := func(hidden bool) {
+				t.Helper()
+				want := threepio.ErrNoAnswer
+				if b.missed && !hidden {
+					want = threepio.ErrNotSent
+				}
+				_, err := asks.Call(t.Context(), &reading{})
+				require.ErrorIs(t, err, want)
+			}
+			for pattern, hides := range hides {
+				ends(false)
+				sub, err := streams[pattern].Subscribe(1)
+				require.NoError(t, err)
+				ends(hides)
+				require.NoError(t, sub.Close())
 			}
 		})
 

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -521,16 +522,21 @@ func TestLostBeforeTheServerKnows(t *testing.T) {
 			if c.subjects["temperature"] {
 				tell(asked)
 				wait(t, answer)
+				_, _ = fmt.Fprint(c, "-ERR 'Permissions Violation for Subscription to \"humidity\"'\r\n")
 			}
 			return true
 		})
 		var calls *nats.Options // for what nats.go calls when
-		n := open(t, natsdriver.New(s.Addr().String(), driver.JSON, func(o *nats.Options) error { calls = o; return nil }))
+		heard := make(chan struct{}, 1)
+		n := open(t, natsdriver.New(s.Addr().String(), driver.JSON, func(o *nats.Options) error { calls = o; return nil },
+			nats.ErrorHandler(func(*nats.Conn, *nats.Subscription, error) { tell(heard) })))
+		read(t, n.humidity)
 		read(t, n.temperature)
 		wait(t, asked)
 		calls.DisconnectedErrCB(nil, nats.ErrStaleConnection)
-		n.says(t, "temperature fails")
+		n.says(t, "temperature fails", "humidity fails")
 		close(answer)
+		next(t, heard)
 		time.Sleep(50 * time.Millisecond)
 		require.Empty(t, n.said)
 	})
@@ -561,26 +567,40 @@ func TestTellsNobodyWhoHasStopped(t *testing.T) {
 	require.Empty(t, told)
 }
 
-// Whoever has stopped is forgotten, however many come and go.
+// Whoever has stopped is forgotten, however many come and go, and even if the server has yet
+// to say that it knew of them.
 func TestForgetsWhoHasStopped(t *testing.T) {
-	s := serve(t, func(*connection) bool { return true })
+	answer := make(chan struct{})
+	s := serve(t, func(c *connection) bool {
+		if c.subjects["temperature"] {
+			wait(t, answer)
+		}
+		return true
+	})
 	d := natsdriver.New(s.Addr().String(), driver.JSON)
 	receive, err := driver.DeclareSubscriber(d, driver.Endpoint{Name: "temperature"}, driver.Reading{})
 	require.NoError(t, err)
 	require.NoError(t, d.Open(t.Context()))
 	defer func() { require.NoError(t, d.Close()) }()
 
-	stopped := func() weak.Pointer[deaf] {
-		s := new(deaf)
-		stop, err := receive(s)
-		require.NoError(t, err)
-		require.NoError(t, stop())
-		return weak.Make(s)
-	}()
-	require.Eventually(t, func() bool {
-		runtime.GC()
-		return stopped.Value() == nil
-	}, 10*time.Second, time.Millisecond)
+	forgets := func(times int) {
+		t.Helper()
+		var stopped []weak.Pointer[deaf]
+		for range times {
+			s := new(deaf)
+			stop, err := receive(s)
+			require.NoError(t, err)
+			require.NoError(t, stop())
+			stopped = append(stopped, weak.Make(s))
+		}
+		require.Eventually(t, func() bool {
+			runtime.GC()
+			return !slices.ContainsFunc(stopped, func(s weak.Pointer[deaf]) bool { return s.Value() != nil })
+		}, 5*time.Second, time.Millisecond) // and not just once the server waits no longer
+	}
+	forgets(100)
+	close(answer)
+	forgets(100)
 }
 
 // deaf is a sink that has memory of its own, so that it shows when nobody has it any more.
@@ -590,8 +610,8 @@ func (*deaf) Deliver(driver.Message) {}
 func (*deaf) Fail(error)             {}
 func (*deaf) Recover()               {}
 
-// A server that is slow to answer is not asked again for each who comes and goes meanwhile,
-// but once for all of them, and that is all.
+// A server that is slow to answer is not asked again for each who comes meanwhile, but once
+// for all who are still there by then.
 func TestAsksOneThingAtATime(t *testing.T) {
 	var asked atomic.Int32
 	answer := make(chan struct{})
@@ -601,8 +621,8 @@ func TestAsksOneThingAtATime(t *testing.T) {
 		}
 		return true
 	})
-	n := open(t, natsdriver.New(s.Addr().String(), driver.JSON))
-	isAsked := func(times int32) { // and not once more
+	n := open(t, natsdriver.New(s.Addr().String(), driver.JSON, nats.PingInterval(time.Hour))) // or nats.go asks as well
+	isAsked := func(times int32) {                                                             // and not once more
 		t.Helper()
 		require.Eventually(t, func() bool { return asked.Load() == times }, 10*time.Second, time.Millisecond)
 		time.Sleep(50 * time.Millisecond)
@@ -611,9 +631,186 @@ func TestAsksOneThingAtATime(t *testing.T) {
 	for range 100 {
 		require.NoError(t, read(t, n.temperature).Close())
 	}
+	read(t, n.temperature)
+	read(t, n.humidity)
 	isAsked(1)
 	close(answer)
 	isAsked(2)
+	require.NoError(t, read(t, n.temperature).Close()) // who is not the last to read it
+	isAsked(2)
+}
+
+// A server can refuse a subscription and leave the connection. It says so before it answers,
+// but nats.go passes the one on from another goroutine than the other, so what it has said may
+// be heard last. Until then nobody is said to work, since it can be about any of them.
+func TestSaysWhoIsRefused(t *testing.T) {
+	var (
+		lose  = make(chan struct{})
+		heard = make(chan struct{}, 1) // of the first, by the program
+		rest  = make(chan struct{})    // it goes on, and nats.go with it
+	)
+	s := serve(t, func(c *connection) bool {
+		switch {
+		case c.pings == 1 && c.n < 3:
+			go func() { wait(t, lose); c.Close() }()
+		case c.pings == 2 && c.n == 2: // it has read them all by then
+			_, _ = fmt.Fprint(c, "-ERR 'Permissions Violation for Subscription to \"humidity\"'\r\n"+
+				"-ERR 'Permissions Violation for Subscription to \"requests.valve\" using queue \"servers\"'\r\n")
+		}
+		return true
+	})
+	n := open(t, natsdriver.New(s.Addr().String(), driver.JSON, nats.ReconnectWait(time.Millisecond),
+		nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
+			if errors.Is(err, nats.ErrPermissionViolation) { // and not that it cannot write
+				tell(heard)
+				wait(t, rest)
+			}
+		})), "valve")
+	read(t, n.temperature)
+	read(t, n.humidity)
+	quiet := func() {
+		t.Helper()
+		time.Sleep(50 * time.Millisecond)
+		require.Empty(t, n.said)
+	}
+
+	lose <- struct{}{}
+	n.says(t, "temperature fails", "humidity fails", "valve fails")
+	next(t, heard)
+	quiet()
+	close(rest)
+	n.says(t, "temperature works")
+	quiet()
+
+	lose <- struct{}{}
+	n.says(t, "temperature fails")
+	n.says(t, "temperature works", "humidity works", "valve works")
+}
+
+// A server that refuses a subscription because there are too many does not say which. So it
+// can be any that it has yet to answer for, and what it answers then says nothing any more.
+func TestSaysWhoMayBeRefused(t *testing.T) {
+	lose, asked := make(chan struct{}), make(chan struct{}, 1)
+	refused := 0 // on so many connections, once each
+	s := serve(t, func(c *connection) bool {
+		switch {
+		case c.pings == 1 && c.n < 3:
+			go func() { wait(t, lose); c.Close() }()
+		case c.subjects["humidity"] && c.n < 3 && refused < c.n:
+			refused++
+			_, _ = fmt.Fprint(c, "-ERR 'maximum subscriptions exceeded'\r\n")
+		case c.n == 2 && c.pings == 3: // by nats.go and by the driver
+			tell(asked)
+		}
+		return true
+	})
+	n := open(t, natsdriver.New(s.Addr().String(), driver.JSON, nats.ReconnectWait(time.Millisecond),
+		nats.ErrorHandler(func(*nats.Conn, *nats.Subscription, error) {}))) // or it prints them
+	quiet := func() {
+		t.Helper()
+		time.Sleep(50 * time.Millisecond)
+		require.Empty(t, n.said)
+	}
+
+	read(t, n.temperature)
+	quiet() // the server has answered for it
+	humidity := read(t, n.humidity)
+	n.says(t, "humidity fails")
+	require.NoError(t, humidity.Close())
+	read(t, n.humidity)
+	quiet()
+
+	lose <- struct{}{}
+	n.says(t, "temperature fails")
+	next(t, asked)
+	quiet()
+
+	lose <- struct{}{}
+	n.says(t, "temperature works", "humidity works")
+}
+
+// What has gone wrong on a connection does not keep those who subscribe after that from
+// working: that nats.go could not write once, that somebody was refused, or both.
+func TestSaysWhoWorksAfterSomethingWentWrong(t *testing.T) {
+	refused := false
+	s := serve(t, func(c *connection) bool {
+		if c.subjects["humidity"] && !refused {
+			refused = true
+			_, _ = fmt.Fprint(c, "-ERR 'Permissions Violation for Subscription to \"humidity\"'\r\n")
+		}
+		return true
+	})
+	var bad atomic.Bool
+	network := line{close: func() {}, write: func() error {
+		if bad.Load() {
+			return io.ErrClosedPipe
+		}
+		return nil
+	}}
+	failed := make(chan struct{}, 1)
+	d := natsdriver.New(s.Addr().String(), driver.JSON, nats.SetCustomDialer(network),
+		nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
+			if errors.Is(err, io.ErrClosedPipe) {
+				tell(failed)
+			}
+		}))
+	send, err := driver.DeclarePublisher(d, driver.Endpoint{Name: "temperature"})
+	require.NoError(t, err)
+	reads := map[string]driver.Receive{}
+	for _, name := range []string{"humidity", "temperature"} {
+		reads[name], err = driver.DeclareSubscriber(d, driver.Endpoint{Name: name}, driver.Reading{})
+		require.NoError(t, err)
+	}
+	require.NoError(t, d.Open(t.Context()))
+	defer d.Close()
+	cannotWrite := func() {
+		t.Helper()
+		bad.Store(true)
+		require.NoError(t, send(t.Context(), &reading{}))
+		next(t, failed)
+		bad.Store(false)
+	}
+	hears := func(name string) error {
+		t.Helper()
+		told := make(sink, 1)
+		_, err := reads[name](told)
+		require.NoError(t, err)
+		return next(t, told)
+	}
+
+	cannotWrite()
+	require.NoError(t, hears("temperature"))
+	require.ErrorIs(t, hears("humidity"), nats.ErrPermissionViolation)
+	require.NoError(t, hears("temperature"))
+	cannotWrite()
+	require.NoError(t, hears("temperature"))
+}
+
+// A program that may read no answer does not ask, since nobody would hear of it. But if there
+// are too many subscriptions, it can be another one that the server has refused.
+func TestCallsOnceSomethingIsRefused(t *testing.T) {
+	for says, ends := range map[string]error{
+		`Permissions Violation for Subscription to "%s"`: threepio.ErrNotSent,
+		"maximum subscriptions exceeded":                 threepio.ErrNoAnswer,
+	} {
+		t.Run(ends.Error(), func(t *testing.T) {
+			s := serve(t, func(c *connection) bool {
+				for inbox := range c.subjects {
+					_, _ = fmt.Fprintf(c, "-ERR '%s'\r\n", strings.ReplaceAll(says, "%s", inbox))
+				}
+				return true
+			})
+			heard := make(chan struct{}, 1)
+			n := threepio.New(natsdriver.New(s.Addr().String(), driver.JSON,
+				nats.ErrorHandler(func(*nats.Conn, *nats.Subscription, error) { tell(heard) })))
+			valve := threepio.NewClient(n, threepio.Procedure[reading, reading]{Name: "valve"}, 50*time.Millisecond)
+			require.NoError(t, n.Open(t.Context()))
+			defer n.Close()
+			next(t, heard)
+			_, err := valve.Call(t.Context(), &reading{})
+			require.ErrorIs(t, err, ends)
+		})
+	}
 }
 
 // A call that nobody answers is forgotten once it is given up.

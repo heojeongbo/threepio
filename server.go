@@ -33,6 +33,7 @@ var (
 // A request is never handled twice by one program. Where several handle the same
 // procedure, it is up to the transport whether it goes to one of them or to all.
 func Handle[Req, Res any](n *Node, p Procedure[Req, Res], fn func(ctx context.Context, req *Req) (*Res, error), opts ...Option) {
+	p.Procedure = true
 	s := &server[Req, Res]{endpoint: newEndpoint(n, "serve", Endpoint(p), opts), fn: fn}
 	s.declare(func() error {
 		switch {

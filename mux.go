@@ -8,7 +8,8 @@ import (
 	"github.com/heojeongbo/threepio/driver"
 )
 
-// Route gives the endpoints Match picks to Driver.
+// Route gives the endpoints Match picks to Driver. A topic and a procedure can have the
+// same name, and Endpoint.Procedure says which it is asked about.
 type Route struct {
 	Match  func(ep Endpoint) bool
 	Driver driver.Driver

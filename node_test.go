@@ -145,6 +145,10 @@ func TestNode_Open(t *testing.T) {
 		threepio.NewPublisher(n, threepio.Topic[reading]{Name: "{where}/temperature"})
 		threepio.NewPublisher(n, threepio.Topic[reading]{})
 		threepio.NewPublisher(n, temperature, threepio.Every(time.Second))
+		told := threepio.Topic[reading]{Name: "greenhouse/valve/set", Procedure: true} // as a hook is
+		threepio.NewPublisher(n, told)
+		threepio.NewState(n, told, time.Second)
+		threepio.NewStream(n, told)
 		retained := setValve
 		retained.Retained = true
 		threepio.NewClient(n, setValve, 0)
@@ -166,6 +170,9 @@ threepio: subscribe "{where}/temperature": a pattern stands for several names, a
 threepio: publish "{where}/temperature": a pattern stands for several names, and can only be read as a stream
 threepio: publish "": it has no name
 threepio: publish "greenhouse/temperature": only a topic that is read has a use for Every
+threepio: publish "greenhouse/valve/set": it says that it is a procedure, and is declared as a topic
+threepio: subscribe "greenhouse/valve/set": it says that it is a procedure, and is declared as a topic
+threepio: subscribe "greenhouse/valve/set": it says that it is a procedure, and is declared as a topic
 threepio: call "greenhouse/valve/set": a call needs a timeout
 threepio: call "greenhouse/valve/set": a procedure has no last message to keep, so it cannot be Retained
 threepio: call "{house}/greenhouse/valve/set": a pattern stands for several names, and can only be read as a stream
@@ -184,7 +191,10 @@ threepio: serve "greenhouse/valve/set": the node already has a handler for it`)
 		x := require.New(t)
 		var unavailable log
 		n := newFaulty(t, faulty.Driver{OnDeclare: func(*driver.Endpoint) error { return errFault }})
-		n.Hooks.Unavailable = unavailable.add
+		n.Hooks.Unavailable = func(ep threepio.Endpoint, err error) {
+			unavailable.add(ep, err)
+			x.Equal(ep.Name == setValve.Name, ep.Procedure)
+		}
 
 		s := threepio.NewState(n, temperature, time.Second, threepio.Optional())
 		p := threepio.NewPublisher(n, temperature, threepio.Optional())
