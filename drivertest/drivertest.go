@@ -40,7 +40,7 @@ import (
 //
 // The names of Topic and Procedure are also used with a 2 after them, and that of
 // Procedure for a topic as well, which matters to a transport that has to know its names
-// beforehand.
+// beforehand. So does that each of the two programs sends, reads, calls and serves.
 type Suite[M, Req, Res any] struct {
 	// Pair returns two programs that can reach each other. Every check asks for
 	// two new ones, declares on them, opens them and closes them.

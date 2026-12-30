@@ -1,9 +1,95 @@
 # Changelog
 
+## v0.5.1 — 2026-12-30
+
+No code of the package has changed, but both drivers in `examples/brokers` have. Whoever has
+copied one wants the new one. Both have one more file, `link.go`, and the MQTT driver `dial.go` as
+well.
+
+Fixed in the NATS driver:
+
+- After some seconds without a network, what was sent before could arrive after newer messages, and
+  a request could be handled half a minute late.
+- If the network broke just as nats.go wrote a subscription, that one never heard anything any
+  more, and was said to work. Now the driver makes each connection by itself, and has everybody
+  subscribe anew.
+- A network that stood still could go unnoticed for as long as the program went on sending.
+- On a network of 100 KB a second, a message of 900 KB ended the connection, whether the program
+  sent it or read it.
+- A server that took a connection to `wss://` and then said nothing was waited for without end.
+- An error of the server that nats.go does not know ended the connection for good, such as that a
+  name is too long. That one is refused now.
+- A request that was given up while there was no connection left all the same.
+- A call could leave before the server had answered for the subscription that the answer comes in
+  by. If the server refused that, somebody acted on the request, and the caller never heard of it.
+  Now such a call ends with `ErrNotSent`, as it does over MQTT.
+- What the program reads could be said to work before the server knew of it, or right after it was
+  said to fail, with no connection there. Another error could hide that the server refuses it.
+- If no connection could be made at first, whoever reads was told that there is none, and not why.
+- To begin to read, to end that and to close waited until a connection was made, or something was
+  written.
+- A handler of the program that took its time, such as a `nats.ErrorHandler`, held up whoever was
+  to hear that the connection is lost or back.
+
+Fixed in the MQTT driver:
+
+- One message that took its time to decode held up all the others, each request and answer, and
+  that the connection was lost. What waited for that took as much memory as there was. Now each
+  subscription has a queue of its own. Once 64 MB wait in it, it goes on with the newest.
+- What a program sent right after it had begun to read overtook that, and was not heard.
+- The last message of a retained topic could be missing if a large one was on its way. Mosquitto
+  holds it back then.
+- On a slow network the connection was given up while a large message was on its way, or the last
+  one of each of many topics, and the next connection began with the same again. Now whatever
+  arrives says that the broker is there.
+- A name with a control character, or one that is too long, ended every connection. So did a
+  retained message of more than 256 MB. They are refused. So did a retained message that the broker
+  does not take, such as on a topic that the program may not send to, if it says so. That one is
+  kept no longer.
+- Two programs with the same client id ended each other's connection thousands of times a
+  second. Now they wait between two attempts.
+- If the broker had a keep alive of its own, the driver noticed a network that stood still only
+  after as long, and never if that was 0.
+- When somebody had the last message of a topic forgotten, whoever read it was said to fail.
+- A connection to `mqtts://` by way of a proxy failed, or was waited for without end.
+- With several brokers, `Open` returned as soon as the first of them could not be reached.
+- Whoever reads was told that there is no connection, and not why the broker had ended it.
+- That a topic is read both retained and not is an `errors.ErrUnsupported`.
+
+Fixed in both:
+
+- `Open` returned nil for an address of no use, such as `localhost:1883` over MQTT, or one with a
+  port that there is none of. It says what is wrong.
+- `Close` could lose the last message if something came in meanwhile. Now it waits until the broker
+  has read what was sent, for up to 5 seconds. What it has not read by then is dropped, so that it
+  does not arrive later.
+- A message that was given up while the client library was writing something of its own left all
+  the same. Over NATS it still can, if nats.go begins to write just as it is handed the message.
+
+Changed in the MQTT driver:
+
+- It sends the pings itself, two in each `KeepAlive`, and what else there is to write while it is
+  connected. So a `PingHandler`, a `Session` or a `PublishHook` of the program has no effect any
+  more.
+
+Changed in the NATS driver:
+
+- It calls the `nats.ConnectHandler` and the `nats.DisconnectErrHandler` of the program, which it
+  had replaced. Each connection is a new one, so a `nats.ReconnectHandler` still hears of none.
+- It connects only to the servers that the program names, and no more to others that they tell
+  it of.
+- Each message is a write of its own, since nats.go no longer gathers them. So 190,000 small ones
+  go out in a second, where it was 800,000.
+
+In the documents: that `Subscribe` does not wait for the transport, and what v0.5.0 changes for a
+program that declares something without the names of the fields.
+
 ## v0.5.0 — 2026-12-29
 
 A driver needs no change, and a program none unless it compares all of an `Endpoint` it is
-told of, and not only the name.
+told of, and not only the name, or leaves out the names of the fields as it declares something.
+There is one more of them, so `Topic[Reading]{"house/door", "", true}` no longer builds, and
+`Topic[Reading]{Name: "house/door", Retained: true}` does.
 
 New:
 

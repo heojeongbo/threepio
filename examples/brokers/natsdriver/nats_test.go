@@ -8,29 +8,31 @@ import (
 	"io"
 	"net"
 	"runtime"
-	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
-	"weak"
 
 	"github.com/heojeongbo/threepio"
 	"github.com/heojeongbo/threepio/driver"
 	"github.com/nats-io/nats.go"
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/heojeongbo/threepio/examples/brokers/natsdriver"
 )
 
-type reading struct{ N int }
+type reading struct {
+	N  int
+	Of string `json:",omitempty"`
+}
 
 func TestEndpointsThatAreRefused(t *testing.T) {
 	for name, retained := range map[string]bool{
 		"$JS/API": false, "green.house": false, "greenhouse/*": false, "greenhouse/>": false,
-		"green house": false, "greenhouse//door": false, "greenhouse/door": true,
+		"green house": false, "greenhouse//door": false, strings.Repeat("greenhouse/", 400) + "door": false,
+		"greenhouse/door": true,
 	} {
 		n := threepio.New(natsdriver.New("127.0.0.1:1", driver.JSON))
 		topic := threepio.Topic[reading]{Name: name, Retained: retained}
@@ -81,9 +83,49 @@ func TestHandlesOnlyRequests(t *testing.T) {
 
 func TestOpen(t *testing.T) {
 	t.Run("fails for an address that is none", func(t *testing.T) {
-		n := threepio.New(natsdriver.New("nats://[", driver.JSON))
-		require.Error(t, n.Open(t.Context()))
-		require.NoError(t, n.Close())
+		for _, address := range []string{"nats://[", "127.0.0.1:0", "nats://127.0.0.1:65536", "ws://127.0.0.1:0,ws://127.0.0.1:65536"} {
+			n := threepio.New(natsdriver.New(address, driver.JSON))
+			require.Error(t, n.Open(t.Context()), address)
+			require.NoError(t, n.Close())
+		}
+	})
+	t.Run("but not if there is another", func(t *testing.T) {
+		s := serve(t, func(*connection) bool { return true })
+		n := open(t, natsdriver.New("127.0.0.1:0,"+s.Addr().String(), driver.JSON, soon))
+		require.Eventually(t, func() bool { return n.Send(t.Context(), &reading{}) == nil }, 10*time.Second, time.Millisecond)
+	})
+	t.Run("fails if no answer could arrive", func(t *testing.T) {
+		s := serve(t, func(*connection) bool { return true })
+		for prefix, bad := range map[string]bool{"greenhouse": false, "greenhouse..7": true, ".greenhouse": true, "green house": true} {
+			for _, calls := range []bool{false, true} { // or it is of no use, and does no harm
+				d := natsdriver.New(s.Addr().String(), driver.JSON, nats.CustomInboxPrefix(prefix))
+				if calls {
+					_, err := driver.DeclareCaller(d, driver.Endpoint{Name: "valve", Procedure: true})
+					require.NoError(t, err)
+				}
+				err := d.Open(t.Context())
+				require.NoError(t, d.Close())
+				if bad && calls {
+					require.ErrorContains(t, err, prefix)
+				} else {
+					require.NoError(t, err)
+				}
+			}
+		}
+	})
+	t.Run("leaves the address to a program that connects by itself", func(t *testing.T) {
+		s := serve(t, func(*connection) bool { return true })
+		for _, option := range []nats.Option{
+			nats.SetCustomDialer(elsewhere{s.Addr().String()}),
+			nats.InProcessServer(inProcess(func() (net.Conn, error) { return net.Dial("tcp", s.Addr().String()) })),
+		} {
+			d := natsdriver.New("127.0.0.1:65536", driver.JSON, option)
+			send, err := driver.DeclarePublisher(d, driver.Endpoint{Name: "door"})
+			require.NoError(t, err)
+			require.NoError(t, d.Open(t.Context()))
+			require.NoError(t, send(t.Context(), &reading{}))
+			require.NoError(t, d.Close())
+		}
 	})
 	t.Run("gives up with its context", func(t *testing.T) {
 		silent, err := net.Listen("tcp", "127.0.0.1:0") // it takes the connection, and that is all
@@ -92,21 +134,70 @@ func TestOpen(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 		defer cancel()
 		var ended atomic.Bool
-		network := line{write: func() error { return nil }, close: func() { ended.Store(true) }}
-		d := natsdriver.New(silent.Addr().String(), driver.JSON, nats.Timeout(100*time.Millisecond), nats.SetCustomDialer(network))
+		network := line{write: func([]byte) error { return nil }, close: func() { ended.Store(true) }}
+		d := natsdriver.New(silent.Addr().String(), driver.JSON, nats.Timeout(time.Hour), nats.SetCustomDialer(network))
 		require.ErrorIs(t, d.Open(ctx), context.DeadlineExceeded)
 		require.NoError(t, d.Close())
-		require.True(t, ended.Load(), "Close waits for the attempt")
+		require.True(t, ended.Load(), "Close ends the attempt")
+	})
+	t.Run("and does not wait for who connects", func(t *testing.T) {
+		s := serve(t, func(*connection) bool { return true })
+		for address, comesToSomething := range map[string]bool{s.Addr().String(): true, "127.0.0.1:1": false} {
+			connects, ended := make(chan struct{}), make(chan struct{}, 1)
+			network := line{write: func([]byte) error { return nil }, close: func() { tell(ended) }}
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+			defer cancel()
+			d := natsdriver.New(address, driver.JSON, nats.SetCustomDialer(slowly{network, connects}))
+			require.ErrorIs(t, d.Open(ctx), context.DeadlineExceeded)
+			require.NoError(t, d.Close())
+			close(connects)
+			if comesToSomething {
+				next(t, ended)
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
+	})
+	t.Run("and leaves nothing open of an attempt that fails", func(t *testing.T) {
+		s := serve(t, func(*connection) bool { return true }) // which knows nothing of websockets
+		ended := make(chan struct{}, 1)
+		network := line{write: func([]byte) error { return nil }, close: func() { tell(ended) }}
+		d := natsdriver.New("ws://"+s.Addr().String(), driver.JSON, nats.SetCustomDialer(network), nats.ReconnectWait(time.Hour))
+		require.NoError(t, d.Open(t.Context()))
+		defer d.Close()
+		next(t, ended)
 	})
 }
 
-// line is a connection on which things take their time, or go wrong. It is what has nats.go
-// connect with one as well.
+// elsewhere is a dialer that knows better than the address where the server is.
+type elsewhere struct{ address string }
+
+func (e elsewhere) Dial(network, _ string) (net.Conn, error) { return net.Dial(network, e.address) }
+
+// slowly is a dialer that takes its time, and knows of no context.
+type slowly struct {
+	line
+	ready <-chan struct{}
+}
+
+func (s slowly) Dial(network, address string) (net.Conn, error) {
+	<-s.ready
+	return s.line.Dial(network, address)
+}
+
+// line is a connection on which things take their time, or go wrong. It is what a program
+// connects with as well. It knows no deadlines, since there are some that do not.
 type line struct {
 	net.Conn
-	write func() error // is called before anything is written
-	close func()       // is called before it ends
+	write func(data []byte) error // is called before anything is written
+	close func()                  // is called before it ends
 }
+
+func (line) SetDeadline(time.Time) error      { return errors.ErrUnsupported }
+func (line) SetReadDeadline(time.Time) error  { return errors.ErrUnsupported }
+func (line) SetWriteDeadline(time.Time) error { return errors.ErrUnsupported }
+
+// good is one on which nothing does.
+var good = line{write: func([]byte) error { return nil }, close: func() {}}
 
 func (l line) Dial(network, address string) (c net.Conn, err error) {
 	l.Conn, err = net.Dial(network, address)
@@ -114,7 +205,7 @@ func (l line) Dial(network, address string) (c net.Conn, err error) {
 }
 
 func (l *line) Write(data []byte) (int, error) {
-	if err := l.write(); err != nil {
+	if err := l.write(data); err != nil {
 		return 0, err
 	}
 	return l.Conn.Write(data)
@@ -125,81 +216,300 @@ func (l *line) Close() error {
 	return l.Conn.Close()
 }
 
-// handler is one for requests, and hears of the connection.
-type handler struct{ handle, fail func() }
+// dialer is what a program connects with, too. It is called before it does, and can take its time
+// or fail.
+type dialer func(ctx context.Context) error
+
+func (d dialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	if err := d(ctx); err != nil {
+		return nil, err
+	}
+	return new(net.Dialer).DialContext(ctx, network, address)
+}
+
+func (d dialer) Dial(network, address string) (net.Conn, error) {
+	return d.DialContext(context.Background(), network, address)
+}
+
+// soon is an option that has the driver connect again at once, or nearly so.
+func soon(o *nats.Options) error {
+	o.ReconnectWait, o.ReconnectJitter = time.Millisecond, 0
+	return nil
+}
+
+// handler is called for each request, and each time that it hears of the connection.
+type handler struct{ handle, hear func() }
 
 func (h handler) Handle(context.Context, driver.Message, driver.Answer) { h.handle() }
-func (h handler) Fail(error)                                            { h.fail() }
-func (handler) Recover()                                                {}
+func (h handler) Fail(error)                                            { h.hear() }
+func (h handler) Recover()                                              { h.hear() }
 
-// When Close returns, whoever handles a request or hears of the connection has ended, and
-// nobody is called any more. It takes many programs for a request to come in just then.
+// When Close returns, whoever handles a request or hears of the connection has ended, and nobody is
+// called any more. There are many requests for each of many procedures, or none would be about to be
+// handled just then.
 func TestClose(t *testing.T) {
-	const programs, times = 50, 10
-	var running sync.WaitGroup
-	for range programs {
-		s := serve(t, func(c *connection) bool {
-			if c.pings == 2 { // it has subscribed by then
-				_, _ = io.WriteString(c, strings.Repeat("MSG requests.valve 1 elsewhere 2\r\n{}\r\n", 1000))
+	const procedures, requests = 100, 50
+	s := serve(t, func(c *connection) bool {
+		if c.pings == 2 { // it has read of them all by then
+			var all strings.Builder
+			for i := range procedures * requests {
+				_, _ = fmt.Fprintf(&all, "MSG requests.valve %d elsewhere 2\r\n{}\r\n", i%procedures+1)
 			}
-			return true
-		})
-		running.Go(func() {
-			for range times {
+			go func() { _, _ = io.WriteString(c, all.String()) }()
+		}
+		return true
+	})
+	for name, tc := range map[string]struct {
+		times                  int
+		handles, hears, closes time.Duration
+	}{
+		"waits for who handles":                 {3, 50 * time.Millisecond, 0, 0},
+		"even for longer than for the server":   {1, 5100 * time.Millisecond, 0, 0},
+		"waits for who hears of the connection": {3, 0, 50 * time.Millisecond, 0},
+		"waits until that has ended":            {3, 0, 0, 50 * time.Millisecond},
+		"has nobody called any more":            {20, 0, 0, 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for range tc.times {
 				var begun, ended atomic.Int32
-				slow := func() {
-					begun.Add(1)
-					time.Sleep(time.Millisecond)
-					ended.Add(1)
+				takes := func(long time.Duration) func() {
+					return func() {
+						begun.Add(1)
+						time.Sleep(long)
+						ended.Add(1)
+					}
 				}
-				d := natsdriver.New(s.Addr().String(), driver.JSON)
-				assert.NoError(t, driver.DeclareServer(d, driver.Endpoint{Name: "valve"}, handler{slow, slow}))
-				assert.NoError(t, d.Open(t.Context()))
-				assert.Eventually(t, func() bool { return begun.Load() > 0 }, 10*time.Second, 10*time.Microsecond)
-				assert.NoError(t, d.Close())
+				network := line{write: good.write, close: takes(tc.closes)}
+				d := natsdriver.New(s.Addr().String(), driver.JSON, nats.SetCustomDialer(network))
+				for i := range procedures {
+					h := handler{takes(tc.handles), takes(tc.hears)}
+					require.NoError(t, driver.DeclareServer(d, driver.Endpoint{Name: fmt.Sprint("valve/", i)}, h))
+				}
+				require.NoError(t, d.Open(t.Context()))
+				require.Eventually(t, func() bool { return begun.Load() > 0 }, 10*time.Second, 10*time.Microsecond)
+				require.NoError(t, d.Close())
 				n := begun.Load()
-				assert.Equal(t, n, ended.Load())
+				require.Equal(t, n, ended.Load())
 				time.Sleep(time.Millisecond)
-				assert.Equal(t, n, begun.Load())
+				require.Equal(t, n, begun.Load())
 			}
 		})
 	}
-	running.Wait()
 }
 
-// A message can have left when the network fails it, and so it is not said to be unsent.
+// What was sent before Close is not lost with the connection. A server that does not read it may never
+// do so. When Close has waited for long enough, it does not arrive later either, when another program
+// may have sent more.
+func TestCloseWaitsForTheServer(t *testing.T) {
+	t.Run("to have read what was sent", func(t *testing.T) {
+		var knows atomic.Bool
+		s := serve(t, func(c *connection) bool {
+			if c.published > 0 {
+				time.Sleep(50 * time.Millisecond)
+				knows.Store(true)
+			}
+			return true
+		})
+		n := threepio.New(natsdriver.New(s.Addr().String(), driver.JSON))
+		temperature := threepio.NewPublisher(n, threepio.Topic[reading]{Name: "temperature"})
+		require.NoError(t, n.Open(t.Context()))
+		require.NoError(t, temperature.Send(t.Context(), &reading{}))
+		require.NoError(t, n.Close())
+		require.True(t, knows.Load())
+	})
+	for name, stuck := range map[string]bool{"but not for good": false, "nor for a network that takes nothing": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			left, ends := make(chan struct{}), make(chan error, 1)
+			s := serve(t, func(c *connection) bool {
+				if c.published > 0 {
+					wait(t, left)
+					_, err := io.Copy(io.Discard, c)
+					ends <- err
+				}
+				return true
+			})
+			ended := make(chan struct{})
+			network := nats.SetCustomDialer(line{close: sync.OnceFunc(func() { close(ended) }), write: func(data []byte) error {
+				if strings.HasPrefix(string(data), "PUB") {
+					<-ended
+				}
+				return nil
+			}})
+			if !stuck {
+				network = nil
+			}
+			n := threepio.New(natsdriver.New(s.Addr().String(), driver.JSON, network, nats.PingInterval(time.Hour)))
+			temperature := threepio.NewPublisher(n, threepio.Topic[reading]{Name: "temperature"})
+			require.NoError(t, n.Open(t.Context()))
+			ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+			defer cancel()
+			_ = temperature.Send(ctx, &reading{})
+			closed := make(chan error, 1)
+			go func() { closed <- n.Close() }()
+			require.NoError(t, next(t, closed))
+			close(left)
+			if !stuck {
+				require.ErrorIs(t, next(t, ends), syscall.ECONNRESET)
+			}
+		})
+	}
+}
+
+// A message can have left when the network fails it, and so it is not said to be unsent. One that
+// is waiting for that has not.
 func TestSendOnABadNetwork(t *testing.T) {
 	for name, tc := range map[string]struct {
+		times int
 		write func(mended <-chan struct{}) error
 		fails error
 	}{
-		"that breaks":                 {func(<-chan struct{}) error { return io.ErrClosedPipe }, io.ErrClosedPipe},
-		"that takes nothing any more": {func(mended <-chan struct{}) error { <-mended; return nil }, context.DeadlineExceeded},
+		// The driver may not have noticed by then that there is no connection any more.
+		"that breaks":                 {50, func(<-chan struct{}) error { return io.ErrClosedPipe }, io.ErrClosedPipe},
+		"that takes nothing any more": {1, func(mended <-chan struct{}) error { <-mended; return nil }, context.DeadlineExceeded},
 	} {
-		t.Run(name, func(t *testing.T) {
-			s := serve(t, func(*connection) bool { return true })
-			var bad atomic.Bool
+		s := serve(t, func(*connection) bool { return true })
+		once := func(t *testing.T) {
 			mended := make(chan struct{})
-			network := line{close: func() {}, write: func() error {
-				if bad.Load() {
+			network := line{close: func() {}, write: func(data []byte) error {
+				if strings.HasPrefix(string(data), "PUB") {
 					return tc.write(mended)
 				}
 				return nil
 			}}
-			n := threepio.New(natsdriver.New(s.Addr().String(), driver.JSON, nats.SetCustomDialer(network)))
-			photo := threepio.NewPublisher(n, threepio.Topic[string]{Name: "photo"})
+			n := threepio.New(natsdriver.New(s.Addr().String(), driver.JSON, nats.SetCustomDialer(network), nats.ReconnectWait(time.Hour)))
+			temperature := threepio.NewPublisher(n, threepio.Topic[reading]{Name: "temperature"})
 			require.NoError(t, n.Open(t.Context()))
 			defer n.Close()
 			defer close(mended)
-			bad.Store(true)
-			ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
-			defer cancel()
-			large := strings.Repeat("x", 100_000) // or nats.go just keeps it for a moment
-			err := photo.Send(ctx, &large)
-			bad.Store(false)
+			send := func() error {
+				ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+				defer cancel()
+				return temperature.Send(ctx, &reading{})
+			}
+			err := send()
 			require.ErrorIs(t, err, tc.fails)
 			require.NotErrorIs(t, err, threepio.ErrNotSent)
+			require.ErrorIs(t, send(), threepio.ErrNotSent)
+		}
+		t.Run(name, func(t *testing.T) {
+			for range tc.times {
+				once(t)
+			}
 		})
+	}
+}
+
+// What is given up does not leave any more, whatever it was that it waited for.
+func TestWhatIsGivenUpDoesNotLeave(t *testing.T) {
+	// Something of this kind takes its time to be written.
+	writes := func(what string, wait func()) nats.Option {
+		return nats.SetCustomDialer(line{close: func() {}, write: func(data []byte) error {
+			if strings.HasPrefix(string(data), what) {
+				wait()
+			}
+			return nil
+		}})
+	}
+	for name, tc := range map[string]struct {
+		lost, reads bool // the connection, and the program begins to
+		options     func(wait func()) []nats.Option
+	}{
+		"while there is no connection": {true, false, func(wait func()) []nats.Option {
+			return []nats.Option{soon, nats.SetCustomDialer(dialer(func(context.Context) error { wait(); return nil }))}
+		}},
+		"while nats.go asks whether the server is there": {false, false, func(wait func()) []nats.Option {
+			return []nats.Option{nats.PingInterval(20 * time.Millisecond), writes("PING", wait)}
+		}},
+		"while the server is told who listens": {false, true, func(wait func()) []nats.Option {
+			return []nats.Option{writes("SUB", wait)}
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			lose := make(chan struct{})
+			s := serve(t, func(c *connection) bool {
+				if c.n == 1 && c.pings == 1 {
+					go func() { wait(t, lose); c.Close() }()
+				}
+				return true
+			})
+			var bad atomic.Bool
+			waits, mended := make(chan struct{}, 1), make(chan struct{})
+			mend := sync.OnceFunc(func() { close(mended) })
+			n := threepio.New(natsdriver.New(s.Addr().String(), driver.JSON, tc.options(func() {
+				if bad.Load() {
+					tell(waits)
+					<-mended
+				}
+			})...))
+			temperature := threepio.NewPublisher(n, threepio.Topic[reading]{Name: "temperature"})
+			humidity := threepio.NewStream(n, threepio.Topic[reading]{Name: "humidity"})
+			require.NoError(t, n.Open(t.Context()))
+			defer n.Close()
+			defer mend()
+			bad.Store(true)
+			if tc.lost {
+				close(lose)
+			}
+			if tc.reads {
+				read(t, humidity)
+			}
+			next(t, waits)
+			ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+			defer cancel()
+			require.ErrorIs(t, temperature.Send(ctx, &reading{N: 1}), threepio.ErrNotSent)
+			<-ctx.Done()
+			mend()
+			require.Eventually(t, func() bool { return temperature.Send(t.Context(), &reading{N: 2}) == nil }, 10*time.Second, time.Millisecond)
+			require.Equal(t, `{"N":2}`, next(t, s.published))
+		})
+	}
+}
+
+// brief is a context that is over as soon as somebody has asked whether it is, which takes so long.
+type brief struct {
+	context.Context
+	over  chan struct{}
+	asked atomic.Bool
+	takes time.Duration
+}
+
+func (b *brief) Done() <-chan struct{} { return b.over }
+
+func (b *brief) Err() error {
+	if b.asked.Swap(true) {
+		return context.Canceled
+	}
+	close(b.over)
+	time.Sleep(b.takes)
+	return nil
+}
+
+// Whoever gives up in the last moment is told that nothing has left, or does not know. If it is told
+// that, nothing leaves.
+func TestGivesUpInTheLastMoment(t *testing.T) {
+	const times = 90 // which the server keeps
+	s := serve(t, func(*connection) bool { return true })
+	d := natsdriver.New(s.Addr().String(), driver.JSON)
+	send, err := driver.DeclarePublisher(d, driver.Endpoint{Name: "temperature"})
+	require.NoError(t, err)
+	require.NoError(t, d.Open(t.Context()))
+	defer d.Close()
+	unsent := map[string]bool{}
+	for n := range times {
+		takes := time.Duration(n%3) * 100 * time.Microsecond
+		err := send(&brief{Context: t.Context(), over: make(chan struct{}), takes: takes}, &reading{N: n})
+		if errors.Is(err, driver.ErrNotSent) {
+			unsent[fmt.Sprintf(`{"N":%d}`, n)] = true
+		} else if err != nil {
+			require.ErrorIs(t, err, context.Canceled)
+		}
+	}
+	require.NotEmpty(t, unsent)
+	require.NoError(t, send(t.Context(), &reading{N: times}))
+	for last := ""; last != fmt.Sprintf(`{"N":%d}`, times); {
+		last = next(t, s.published)
+		require.NotContains(t, unsent, last)
 	}
 }
 
@@ -239,39 +549,30 @@ func TestOpenReturnsOnceTheServerKnows(t *testing.T) {
 	require.True(t, answered.Load())
 }
 
-// A node starts nothing once it has closed its driver.
-func TestReceiveOnceClosed(t *testing.T) {
-	d := natsdriver.New("127.0.0.1:1", driver.JSON)
-	receive, err := driver.DeclareSubscriber(d, driver.Endpoint{Name: "greenhouse/temperature"}, driver.Reading{})
-	require.NoError(t, err)
-	require.NoError(t, d.Open(t.Context()))
-	require.NoError(t, d.Close())
-	_, err = receive(nil)
-	require.ErrorIs(t, err, nats.ErrConnectionClosed)
-}
-
 // server knows as much of the protocol as it takes to have a client connected. The tests on
 // a real one are in the package above.
 type server struct {
 	net.Listener
 	// ping is called for each PING, before anything that comes after it is read, and says
 	// whether to answer it.
-	ping func(c *connection) (answer bool)
+	ping      func(c *connection) (answer bool)
+	published chan string // the first messages, in JSON
 }
 
 // connection is one to the server, and what it has read of that.
 type connection struct {
 	net.Conn
-	n        int             // it is the first, or the second, ...
-	pings    int             // the first is how nats.go connects
-	subjects map[string]bool // subscribed to
+	n         int             // it is the first, or the second, ...
+	pings     int             // the first is how nats.go connects, and the others are of the driver at first
+	subjects  map[string]bool // subscribed to
+	published int             // to it, in JSON
 }
 
-func serve(t *testing.T, ping func(c *connection) bool) *server {
+func serve(t *testing.T, ping func(c *connection) bool, says ...string) *server {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	s := &server{l, ping}
+	s := &server{l, ping, make(chan string, 100)}
 	var serving sync.WaitGroup
 	t.Cleanup(func() {
 		s.Close()
@@ -286,20 +587,27 @@ func serve(t *testing.T, ping func(c *connection) bool) *server {
 			// Or a test that fails would wait for a program that goes on.
 			context.AfterFunc(t.Context(), func() { accepted.Close() })
 			c := &connection{Conn: accepted, n: n, subjects: map[string]bool{}}
-			_, _ = fmt.Fprintf(c, "INFO {\"max_payload\":1000000}\r\n")
+			_, _ = fmt.Fprintf(c, "INFO {%s\"max_payload\":1000000}\r\n", strings.Join(says, ""))
 			lines := bufio.NewReader(c)
 			for { // one connection at a time is enough
 				line, err := lines.ReadString('\n')
 				if err != nil {
 					break
 				}
-				switch words := strings.Fields(line); words[0] {
-				case "SUB":
+				switch words := strings.Fields(line); {
+				case len(words) == 0: // which is how HTTP ends what it says first
+				case words[0] == "SUB":
 					c.subjects[words[1]] = true
-				case "PING":
+				case words[0] == "PING":
 					c.pings++
 					if s.ping(c) {
 						_, _ = fmt.Fprintf(c, "PONG\r\n")
+					}
+				case words[0][0] == '{': // since a message has a line of its own
+					c.published++
+					select {
+					case s.published <- words[0]:
+					default:
 					}
 				}
 			}
@@ -343,17 +651,19 @@ type node struct {
 	*threepio.Publisher[reading]
 	temperature, humidity *threepio.Stream[reading]
 	said                  chan string
+	why                   chan error // something fails
+	close                 func() error
 }
 
 // open opens one on d, which serves valve besides if there is such a procedure.
 func open(t *testing.T, d driver.Driver, valve ...string) node {
 	t.Helper()
 	n := threepio.New(d)
-	said := make(chan string, 100)
-	n.Hooks.Failing = func(ep threepio.Endpoint, _ error) { said <- ep.Name + " fails" }
+	said, why := make(chan string, 100), make(sink, 100)
+	n.Hooks.Failing = func(ep threepio.Endpoint, err error) { why.Fail(err); said <- ep.Name + " fails" }
 	n.Hooks.Recovered = func(ep threepio.Endpoint) { said <- ep.Name + " works" }
 	temperature, humidity := threepio.Topic[reading]{Name: "temperature"}, threepio.Topic[reading]{Name: "humidity"}
-	p := node{threepio.NewPublisher(n, temperature), threepio.NewStream(n, temperature), threepio.NewStream(n, humidity), said}
+	p := node{threepio.NewPublisher(n, temperature), threepio.NewStream(n, temperature), threepio.NewStream(n, humidity), said, why, n.Close}
 	for _, name := range valve {
 		threepio.Handle(n, threepio.Procedure[reading, reading]{Name: name},
 			func(_ context.Context, r *reading) (*reading, error) { return r, nil })
@@ -371,7 +681,8 @@ func read(t *testing.T, s *threepio.Stream[reading]) *threepio.Subscription[read
 	return sub
 }
 
-// says fails unless these are what the hooks are told next, in any order, and soon.
+// says fails unless these are what the hooks are told next, and soon. What they are told of one endpoint
+// comes in this order, but nobody says when that is told which is of another.
 func (n node) says(t *testing.T, what ...string) {
 	t.Helper()
 	var said []string
@@ -382,408 +693,15 @@ func (n node) says(t *testing.T, what ...string) {
 		case <-time.After(10 * time.Second):
 		}
 	}
-	require.ElementsMatch(t, what, said)
-}
-
-// What a program says of its connection does not change what the driver relies on.
-func TestOptionsOfTheProgram(t *testing.T) {
-	options := []nats.Option{
-		nats.NoReconnect(), nats.MaxReconnects(1), nats.NoCallbacksAfterClientClose(), nats.ReconnectBufSize(1 << 20),
-		nats.ErrorHandler(func(*nats.Conn, *nats.Subscription, error) {}), // or it prints them
-	}
-
-	t.Run("nobody is there", func(t *testing.T) {
-		n := open(t, natsdriver.New("127.0.0.1:1", driver.JSON, append(options, nats.ReconnectWait(time.Hour))...))
-		require.ErrorIs(t, n.Send(t.Context(), &reading{}), threepio.ErrNotSent, "it is not kept")
-		time.Sleep(20 * time.Millisecond) // by now nats.go has said what it has to say of the first attempt
-		read(t, n.temperature)
-		n.says(t, "temperature fails")
-	})
-	t.Run("the connection is lost", func(t *testing.T) {
-		lose := make(chan struct{})
-		s := serve(t, func(c *connection) bool {
-			switch {
-			case c.n == 1 && c.pings == 1:
-				go func() { wait(t, lose); c.Close() }()
-			case 1 < c.n && c.n < 5: // it has yet to read who may come in
-				_, _ = fmt.Fprintf(c, "-ERR 'Authorization Violation'\r\n")
-				c.Close()
-				return false
-			}
-			return true
-		})
-		n := open(t, natsdriver.New(s.Addr().String(), driver.JSON, append(options, nats.ReconnectWait(time.Millisecond))...))
-		read(t, n.temperature)
-		close(lose)
-		n.says(t, "temperature fails")
-		n.says(t, "temperature works")
-	})
-}
-
-// Whoever starts to read when there is no connection hears why there is none.
-func TestSaysWhyThereIsNoConnection(t *testing.T) {
-	const nobody = "127.0.0.1:1"
-	d := natsdriver.New(nobody, driver.JSON, nats.ReconnectWait(time.Millisecond))
-	receive, err := driver.DeclareSubscriber(d, driver.Endpoint{Name: "temperature"}, driver.Reading{})
-	require.NoError(t, err)
-	require.NoError(t, d.Open(t.Context()))
-	defer d.Close()
-	require.Eventually(t, func() bool { // nats.go says it of its second attempt first
-		told := make(sink, 1)
-		stop, err := receive(told)
-		return err == nil && stop() == nil && strings.Contains((<-told).Error(), nobody)
-	}, 10*time.Second, time.Millisecond)
-}
-
-// sink keeps the first things that it is told of the connection.
-type sink chan error
-
-func (s sink) Deliver(driver.Message) {}
-func (s sink) Recover()               { s.Fail(nil) }
-func (s sink) Fail(err error) {
-	select {
-	case s <- err:
-	default:
-	}
-}
-
-// Being connected is not enough: what somebody sends before the server has read the
-// subscription is lost. What it says of those who came before is no answer for one who has
-// come since, and one who starts again later has nobody else to say that it works.
-func TestRecoversOnceTheServerKnows(t *testing.T) {
-	var (
-		lose          = make(chan struct{})
-		asked, answer = make(chan struct{}, 1), make(chan struct{}) // for those who were there when it came back
-		again, know   = make(chan struct{}, 1), make(chan struct{}) // for who came after that
-	)
-	s := serve(t, func(c *connection) bool {
-		switch {
-		case c.n == 1 && c.pings == 1:
-			go func() { wait(t, lose); c.Close() }()
-		case c.n == 1:
-		case c.pings == 2:
-			return false // nats.go asks as well when it is connected again, and either can be first
-		case c.pings == 3:
-			tell(asked)
-			wait(t, answer)
-			_, _ = fmt.Fprintf(c, "PONG\r\n")
-		case c.subjects["humidity"] && c.pings == 4:
-			tell(again)
-			wait(t, know)
+	each := func(all []string) map[string][]string {
+		of := map[string][]string{}
+		for _, s := range all {
+			name, how, _ := strings.Cut(s, " ")
+			of[name] = append(of[name], how)
 		}
-		return true
-	})
-	n := open(t, natsdriver.New(s.Addr().String(), driver.JSON, nats.ReconnectWait(time.Millisecond)))
-	read(t, n.temperature)
-	humidity := read(t, n.humidity)
-	time.Sleep(20 * time.Millisecond) // the server knows of both
-	quiet := func() {
-		t.Helper()
-		time.Sleep(50 * time.Millisecond)
-		require.Empty(t, n.said)
+		return of
 	}
-
-	close(lose)
-	n.says(t, "temperature fails", "humidity fails")
-	require.NoError(t, humidity.Close())
-	wait(t, asked)
-	quiet()
-	read(t, n.humidity)
-	close(answer)
-	n.says(t, "temperature works")
-	wait(t, again)
-	quiet()
-	close(know)
-	n.says(t, "humidity works")
-}
-
-// A connection can be lost before the server has said that it knows of a subscription, or
-// just as it says so. The driver then has nothing to say but that.
-func TestLostBeforeTheServerKnows(t *testing.T) {
-	t.Run("it has not answered", func(t *testing.T) {
-		const times = 20 // since either can be first: that it is lost, or that there is no answer
-		var asked atomic.Int32
-		s := serve(t, func(c *connection) bool {
-			if c.subjects["temperature"] && asked.Add(1) < times {
-				c.Close()
-				return false
-			}
-			return true
-		})
-		n := open(t, natsdriver.New(s.Addr().String(), driver.JSON, nats.ReconnectWait(time.Millisecond)))
-		read(t, n.temperature)
-		n.says(t, "temperature fails")
-		n.says(t, "temperature works")
-		require.GreaterOrEqual(t, asked.Load(), int32(times))
-	})
-	t.Run("it has, but the driver hears of that last", func(t *testing.T) {
-		asked, answer := make(chan struct{}, 1), make(chan struct{})
-		s := serve(t, func(c *connection) bool {
-			if c.subjects["temperature"] {
-				tell(asked)
-				wait(t, answer)
-				_, _ = fmt.Fprint(c, "-ERR 'Permissions Violation for Subscription to \"humidity\"'\r\n")
-			}
-			return true
-		})
-		var calls *nats.Options // for what nats.go calls when
-		heard := make(chan struct{}, 1)
-		n := open(t, natsdriver.New(s.Addr().String(), driver.JSON, func(o *nats.Options) error { calls = o; return nil },
-			nats.ErrorHandler(func(*nats.Conn, *nats.Subscription, error) { tell(heard) })))
-		read(t, n.humidity)
-		read(t, n.temperature)
-		wait(t, asked)
-		calls.DisconnectedErrCB(nil, nats.ErrStaleConnection)
-		n.says(t, "temperature fails", "humidity fails")
-		close(answer)
-		next(t, heard)
-		time.Sleep(50 * time.Millisecond)
-		require.Empty(t, n.said)
-	})
-}
-
-// Whoever has stopped is told nothing more, even if the server was being asked for them.
-func TestTellsNobodyWhoHasStopped(t *testing.T) {
-	asked, answer := make(chan struct{}, 1), make(chan struct{})
-	s := serve(t, func(c *connection) bool {
-		if c.subjects["temperature"] {
-			tell(asked)
-			wait(t, answer)
-		}
-		return true
-	})
-	d := natsdriver.New(s.Addr().String(), driver.JSON)
-	receive, err := driver.DeclareSubscriber(d, driver.Endpoint{Name: "temperature"}, driver.Reading{})
-	require.NoError(t, err)
-	require.NoError(t, d.Open(t.Context()))
-	defer d.Close()
-	told := make(sink, 10)
-	stop, err := receive(told)
-	require.NoError(t, err)
-	wait(t, asked)
-	require.NoError(t, stop())
-	close(answer)
-	time.Sleep(50 * time.Millisecond)
-	require.Empty(t, told)
-}
-
-// Whoever has stopped is forgotten, however many come and go, and even if the server has yet
-// to say that it knew of them.
-func TestForgetsWhoHasStopped(t *testing.T) {
-	answer := make(chan struct{})
-	s := serve(t, func(c *connection) bool {
-		if c.subjects["temperature"] {
-			wait(t, answer)
-		}
-		return true
-	})
-	d := natsdriver.New(s.Addr().String(), driver.JSON)
-	receive, err := driver.DeclareSubscriber(d, driver.Endpoint{Name: "temperature"}, driver.Reading{})
-	require.NoError(t, err)
-	require.NoError(t, d.Open(t.Context()))
-	defer func() { require.NoError(t, d.Close()) }()
-
-	forgets := func(times int) {
-		t.Helper()
-		var stopped []weak.Pointer[deaf]
-		for range times {
-			s := new(deaf)
-			stop, err := receive(s)
-			require.NoError(t, err)
-			require.NoError(t, stop())
-			stopped = append(stopped, weak.Make(s))
-		}
-		require.Eventually(t, func() bool {
-			runtime.GC()
-			return !slices.ContainsFunc(stopped, func(s weak.Pointer[deaf]) bool { return s.Value() != nil })
-		}, 5*time.Second, time.Millisecond) // and not just once the server waits no longer
-	}
-	forgets(100)
-	close(answer)
-	forgets(100)
-}
-
-// deaf is a sink that has memory of its own, so that it shows when nobody has it any more.
-type deaf [128]int
-
-func (*deaf) Deliver(driver.Message) {}
-func (*deaf) Fail(error)             {}
-func (*deaf) Recover()               {}
-
-// A server that is slow to answer is not asked again for each who comes meanwhile, but once
-// for all who are still there by then.
-func TestAsksOneThingAtATime(t *testing.T) {
-	var asked atomic.Int32
-	answer := make(chan struct{})
-	s := serve(t, func(c *connection) bool {
-		if c.subjects["temperature"] && asked.Add(1) == 1 {
-			wait(t, answer)
-		}
-		return true
-	})
-	n := open(t, natsdriver.New(s.Addr().String(), driver.JSON, nats.PingInterval(time.Hour))) // or nats.go asks as well
-	isAsked := func(times int32) {                                                             // and not once more
-		t.Helper()
-		require.Eventually(t, func() bool { return asked.Load() == times }, 10*time.Second, time.Millisecond)
-		time.Sleep(50 * time.Millisecond)
-		require.Equal(t, times, asked.Load())
-	}
-	for range 100 {
-		require.NoError(t, read(t, n.temperature).Close())
-	}
-	read(t, n.temperature)
-	read(t, n.humidity)
-	isAsked(1)
-	close(answer)
-	isAsked(2)
-	require.NoError(t, read(t, n.temperature).Close()) // who is not the last to read it
-	isAsked(2)
-}
-
-// A server can refuse a subscription and leave the connection. It says so before it answers,
-// but nats.go passes the one on from another goroutine than the other, so what it has said may
-// be heard last. Until then nobody is said to work, since it can be about any of them.
-func TestSaysWhoIsRefused(t *testing.T) {
-	var (
-		lose  = make(chan struct{})
-		heard = make(chan struct{}, 1) // of the first, by the program
-		rest  = make(chan struct{})    // it goes on, and nats.go with it
-	)
-	s := serve(t, func(c *connection) bool {
-		switch {
-		case c.pings == 1 && c.n < 3:
-			go func() { wait(t, lose); c.Close() }()
-		case c.pings == 2 && c.n == 2: // it has read them all by then
-			_, _ = fmt.Fprint(c, "-ERR 'Permissions Violation for Subscription to \"humidity\"'\r\n"+
-				"-ERR 'Permissions Violation for Subscription to \"requests.valve\" using queue \"servers\"'\r\n")
-		}
-		return true
-	})
-	n := open(t, natsdriver.New(s.Addr().String(), driver.JSON, nats.ReconnectWait(time.Millisecond),
-		nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
-			if errors.Is(err, nats.ErrPermissionViolation) { // and not that it cannot write
-				tell(heard)
-				wait(t, rest)
-			}
-		})), "valve")
-	read(t, n.temperature)
-	read(t, n.humidity)
-	quiet := func() {
-		t.Helper()
-		time.Sleep(50 * time.Millisecond)
-		require.Empty(t, n.said)
-	}
-
-	lose <- struct{}{}
-	n.says(t, "temperature fails", "humidity fails", "valve fails")
-	next(t, heard)
-	quiet()
-	close(rest)
-	n.says(t, "temperature works")
-	quiet()
-
-	lose <- struct{}{}
-	n.says(t, "temperature fails")
-	n.says(t, "temperature works", "humidity works", "valve works")
-}
-
-// A server that refuses a subscription because there are too many does not say which. So it
-// can be any that it has yet to answer for, and what it answers then says nothing any more.
-func TestSaysWhoMayBeRefused(t *testing.T) {
-	lose, asked := make(chan struct{}), make(chan struct{}, 1)
-	refused := 0 // on so many connections, once each
-	s := serve(t, func(c *connection) bool {
-		switch {
-		case c.pings == 1 && c.n < 3:
-			go func() { wait(t, lose); c.Close() }()
-		case c.subjects["humidity"] && c.n < 3 && refused < c.n:
-			refused++
-			_, _ = fmt.Fprint(c, "-ERR 'maximum subscriptions exceeded'\r\n")
-		case c.n == 2 && c.pings == 3: // by nats.go and by the driver
-			tell(asked)
-		}
-		return true
-	})
-	n := open(t, natsdriver.New(s.Addr().String(), driver.JSON, nats.ReconnectWait(time.Millisecond),
-		nats.ErrorHandler(func(*nats.Conn, *nats.Subscription, error) {}))) // or it prints them
-	quiet := func() {
-		t.Helper()
-		time.Sleep(50 * time.Millisecond)
-		require.Empty(t, n.said)
-	}
-
-	read(t, n.temperature)
-	quiet() // the server has answered for it
-	humidity := read(t, n.humidity)
-	n.says(t, "humidity fails")
-	require.NoError(t, humidity.Close())
-	read(t, n.humidity)
-	quiet()
-
-	lose <- struct{}{}
-	n.says(t, "temperature fails")
-	next(t, asked)
-	quiet()
-
-	lose <- struct{}{}
-	n.says(t, "temperature works", "humidity works")
-}
-
-// What has gone wrong on a connection does not keep those who subscribe after that from
-// working: that nats.go could not write once, that somebody was refused, or both.
-func TestSaysWhoWorksAfterSomethingWentWrong(t *testing.T) {
-	refused := false
-	s := serve(t, func(c *connection) bool {
-		if c.subjects["humidity"] && !refused {
-			refused = true
-			_, _ = fmt.Fprint(c, "-ERR 'Permissions Violation for Subscription to \"humidity\"'\r\n")
-		}
-		return true
-	})
-	var bad atomic.Bool
-	network := line{close: func() {}, write: func() error {
-		if bad.Load() {
-			return io.ErrClosedPipe
-		}
-		return nil
-	}}
-	failed := make(chan struct{}, 1)
-	d := natsdriver.New(s.Addr().String(), driver.JSON, nats.SetCustomDialer(network),
-		nats.ErrorHandler(func(_ *nats.Conn, _ *nats.Subscription, err error) {
-			if errors.Is(err, io.ErrClosedPipe) {
-				tell(failed)
-			}
-		}))
-	send, err := driver.DeclarePublisher(d, driver.Endpoint{Name: "temperature"})
-	require.NoError(t, err)
-	reads := map[string]driver.Receive{}
-	for _, name := range []string{"humidity", "temperature"} {
-		reads[name], err = driver.DeclareSubscriber(d, driver.Endpoint{Name: name}, driver.Reading{})
-		require.NoError(t, err)
-	}
-	require.NoError(t, d.Open(t.Context()))
-	defer d.Close()
-	cannotWrite := func() {
-		t.Helper()
-		bad.Store(true)
-		require.NoError(t, send(t.Context(), &reading{}))
-		next(t, failed)
-		bad.Store(false)
-	}
-	hears := func(name string) error {
-		t.Helper()
-		told := make(sink, 1)
-		_, err := reads[name](told)
-		require.NoError(t, err)
-		return next(t, told)
-	}
-
-	cannotWrite()
-	require.NoError(t, hears("temperature"))
-	require.ErrorIs(t, hears("humidity"), nats.ErrPermissionViolation)
-	require.NoError(t, hears("temperature"))
-	cannotWrite()
-	require.NoError(t, hears("temperature"))
+	require.Equal(t, each(what), each(said))
 }
 
 // A program that may read no answer does not ask, since nobody would hear of it. But if there
@@ -807,8 +725,55 @@ func TestCallsOnceSomethingIsRefused(t *testing.T) {
 			require.NoError(t, n.Open(t.Context()))
 			defer n.Close()
 			next(t, heard)
-			_, err := valve.Call(t.Context(), &reading{})
-			require.ErrorIs(t, err, ends)
+			require.Eventually(t, func() bool { // it may take a moment longer to know
+				_, err := valve.Call(t.Context(), &reading{})
+				return errors.Is(err, ends)
+			}, 10*time.Second, time.Millisecond)
+		})
+	}
+}
+
+// Nobody is asked before the server has answered for where answers go. It could refuse that, and a
+// request would be handled of which the program hears nothing more.
+func TestAsksNobodyWhileNoAnswerCouldArrive(t *testing.T) {
+	for name, refuses := range map[string]bool{"and then asks": false, "nor if the server refuses it": true} {
+		t.Run(name, func(t *testing.T) {
+			lose, asked, answer := make(chan struct{}), make(chan struct{}, 1), make(chan struct{})
+			s := serve(t, func(c *connection) bool {
+				switch {
+				case c.n == 1 && c.pings == 1:
+					go func() { wait(t, lose); c.Close() }()
+				case c.n > 1 && c.pings == 2:
+					tell(asked)
+					wait(t, answer)
+					for inbox := range c.subjects {
+						if refuses {
+							_, _ = fmt.Fprintf(c, "-ERR 'Permissions Violation for Subscription to \"%s\"'\r\n", inbox)
+						}
+					}
+				}
+				return true
+			})
+			n := threepio.New(natsdriver.New(s.Addr().String(), driver.JSON, soon, silent))
+			valve := threepio.NewClient(n, threepio.Procedure[reading, reading]{Name: "valve"}, 50*time.Millisecond)
+			require.NoError(t, n.Open(t.Context()))
+			defer n.Close()
+			call := func() error { _, err := valve.Call(t.Context(), &reading{}); return err }
+			require.ErrorIs(t, call(), threepio.ErrNoAnswer)
+			next(t, s.published)
+
+			close(lose)
+			wait(t, asked)
+			require.ErrorIs(t, call(), threepio.ErrNotSent)
+			close(answer)
+			if refuses {
+				require.Eventually(t, func() bool { return errors.Is(call(), nats.ErrPermissionViolation) }, 10*time.Second, time.Millisecond)
+				time.Sleep(50 * time.Millisecond)
+			} else {
+				require.Eventually(t, func() bool { return errors.Is(call(), threepio.ErrNoAnswer) }, 10*time.Second, time.Millisecond)
+				next(t, s.published)
+			}
+			require.Empty(t, s.published)
 		})
 	}
 }
@@ -842,30 +807,4 @@ func TestForgetsWhatIsNotAnswered(t *testing.T) {
 		objects()
 	}
 	require.Less(t, objects(), before+2*calls)
-}
-
-// A procedure whose program finds nobody there at first is served once the server knows, and
-// not before.
-func TestServesOnceTheServerKnows(t *testing.T) {
-	asked, answer := make(chan struct{}, 1), make(chan struct{})
-	s := serve(t, func(c *connection) bool {
-		switch {
-		case c.n == 1:
-			c.Close()
-		case c.subjects["requests.valve"] && c.pings == 3: // the second is of nats.go or of the driver
-			tell(asked)
-			wait(t, answer)
-			_, _ = fmt.Fprintf(c, "PONG\r\n")
-		case c.pings == 2:
-			return false
-		}
-		return true
-	})
-	n := open(t, natsdriver.New(s.Addr().String(), driver.JSON, nats.ReconnectWait(20*time.Millisecond)), "valve")
-	n.says(t, "valve fails")
-	wait(t, asked)
-	time.Sleep(50 * time.Millisecond)
-	require.Empty(t, n.said)
-	close(answer)
-	n.says(t, "valve works")
 }

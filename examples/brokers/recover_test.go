@@ -1,9 +1,11 @@
 package brokers_test
 
 import (
+	"context"
 	"fmt"
 	"math/rand/v2"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -159,10 +161,105 @@ func (w *witness) Fail(error) {
 	}
 }
 
+// A network can come to a standstill without anybody being told, while a program sends small messages
+// all the time, for which there still is room on the way. The driver notices that all the same, and
+// keeps nobody waiting who begins to read meanwhile. Once the network is back everybody hears what is
+// sent, and not only that it works.
+func TestOutage(t *testing.T) {
+	const topics = 50
+	onEach(t, func(t *testing.T, b broker) {
+		direct := b.program(b) // on a network that is fine
+		p := newProxy(t, b.address, 0)
+		b.address = p.Addr().String()
+		tested := b.program(b)
+
+		var send [topics]driver.Send
+		var receive [topics]driver.Receive
+		for i := range topics {
+			var err error
+			ep := driver.Endpoint{Name: fmt.Sprint("count/", i)}
+			send[i], err = driver.DeclarePublisher(direct, ep)
+			require.NoError(t, err)
+			receive[i], err = driver.DeclareSubscriber(tested, ep, driver.Reading{})
+			require.NoError(t, err)
+		}
+		busy, err := driver.DeclarePublisher(tested, driver.Endpoint{Name: "greenhouse/humidity"})
+		require.NoError(t, err)
+		for _, d := range []driver.Driver{direct, tested} {
+			t.Cleanup(func() { require.NoError(t, d.Close()) })
+			require.NoError(t, d.Open(t.Context()))
+		}
+		var sending sync.WaitGroup
+		ctx, enough := context.WithCancel(t.Context())
+		t.Cleanup(sending.Wait)
+		t.Cleanup(enough)
+		sending.Go(func() {
+			for small := make([]byte, 300); ctx.Err() == nil; time.Sleep(time.Millisecond) {
+				ctx, cancel := context.WithTimeout(ctx, 10*time.Millisecond)
+				_ = busy(ctx, &small) // which fails for a while
+				cancel()
+			}
+		})
+
+		var reads []*latest
+		read := func() {
+			t.Helper()
+			l, begun := &latest{}, time.Now()
+			_, err := receive[len(reads)%topics](l)
+			require.NoError(t, err)
+			require.Less(t, time.Since(begun), time.Second)
+			reads = append(reads, l)
+		}
+		all := func(is func(l *latest) bool, otherwise string) {
+			t.Helper()
+			not := func(l *latest) bool { return !is(l) }
+			require.Eventually(t, func() bool { return !slices.ContainsFunc(reads, not) }, 20*time.Second, 10*time.Millisecond, otherwise)
+		}
+		works := func(l *latest) bool { return l.works.Load() }
+		read()
+		all(works, "it does not work")
+
+		goOn := sync.OnceFunc(p.still())
+		defer goOn()
+		for begun := time.Now(); works(reads[0]); time.Sleep(100 * time.Millisecond) {
+			require.Less(t, time.Since(begun), 30*time.Second, "nobody says that it does not work any more")
+			read()
+		}
+		for range 10 { // while it tries to connect
+			read()
+			time.Sleep(100 * time.Millisecond)
+		}
+		goOn()
+		all(works, "it does not work again")
+		for i := range send {
+			require.NoError(t, send[i](t.Context(), &reading{1}))
+		}
+		all(func(l *latest) bool { return l.n.Load() == 1 }, "somebody hears nothing, and is told that it works")
+	})
+}
+
+// latest is a sink that knows whether it works, and the last number that has come.
+type latest struct {
+	works atomic.Bool
+	n     atomic.Int64
+}
+
+func (l *latest) Fail(error) { l.works.Store(false) }
+func (l *latest) Recover()   { l.works.Store(true) }
+func (l *latest) Deliver(m driver.Message) {
+	var r reading
+	if err := m.Decode(&r); err != nil {
+		panic(err)
+	}
+	l.n.Store(int64(r.N))
+}
+
 // proxy is a way to a broker on which everything takes a while.
 type proxy struct {
 	net.Listener
-	cuts atomic.Int64 // how often its connections have been lost
+	takes time.Duration
+	cuts  atomic.Int64 // how often its connections have been lost
+	gate  sync.RWMutex // is held while nothing is carried
 
 	mu    sync.Mutex
 	conns []net.Conn
@@ -172,7 +269,7 @@ func newProxy(t *testing.T, to string, takes time.Duration) *proxy {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	p := &proxy{Listener: l}
+	p := &proxy{Listener: l, takes: takes}
 	var going sync.WaitGroup
 	t.Cleanup(func() {
 		require.NoError(t, p.Close())
@@ -193,8 +290,8 @@ func newProxy(t *testing.T, to string, takes time.Duration) *proxy {
 			p.mu.Lock()
 			p.conns = append(p.conns, near, far)
 			p.mu.Unlock()
-			going.Go(func() { carry(near, far, takes) })
-			going.Go(func() { carry(far, near, takes) })
+			going.Go(func() { p.carry(near, far) })
+			going.Go(func() { p.carry(far, near) })
 		}
 	})
 	return p
@@ -211,8 +308,20 @@ func (p *proxy) cut() {
 	p.conns = nil
 }
 
+// still has it carry nothing any more, and tells nobody. What is under way arrives once goOn is
+// called.
+func (p *proxy) still() (goOn func()) {
+	p.gate.Lock()
+	return p.gate.Unlock
+}
+
+func (p *proxy) pass() {
+	p.gate.RLock()
+	defer p.gate.RUnlock()
+}
+
 // carry has what comes from one connection arrive at the other, until either ends.
-func carry(to, from net.Conn, takes time.Duration) {
+func (p *proxy) carry(to, from net.Conn) {
 	defer to.Close()
 	type part struct {
 		data []byte
@@ -222,16 +331,18 @@ func carry(to, from net.Conn, takes time.Duration) {
 	go func() {
 		defer close(parts)
 		for {
+			p.pass()
 			data := make([]byte, 16<<10)
 			n, err := from.Read(data)
 			if err != nil {
 				return
 			}
-			parts <- part{data[:n], time.Now().Add(takes)}
+			parts <- part{data[:n], time.Now().Add(p.takes)}
 		}
 	}()
-	for p := range parts {
-		time.Sleep(time.Until(p.due))
-		_, _ = to.Write(p.data) // which says nothing new: if this one has ended, so will from
+	for next := range parts {
+		time.Sleep(time.Until(next.due))
+		p.pass()
+		_, _ = to.Write(next.data) // which says nothing new: if this one has ended, so will from
 	}
 }

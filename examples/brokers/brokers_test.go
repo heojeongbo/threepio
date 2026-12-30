@@ -41,6 +41,7 @@ type broker struct {
 	hello   string // what has it answer, unless it speaks first
 	retains bool   // keeps the last message of a topic
 	missed  bool   // says so if nobody serves a procedure
+	longest int    // how many bytes a name can have
 	program func(b broker) driver.Driver
 	codec   driver.Codec
 	name    string        // of its container
@@ -58,6 +59,7 @@ var brokers = map[string]broker{
 		port:    "1883",
 		hello:   "\x10\x0d\x00\x04MQTT\x05\x02\x00\x05\x00\x00\x00", // a CONNECT
 		retains: true,
+		longest: 65_511,
 		codec:   driver.JSON,
 		program: func(b broker) driver.Driver {
 			return mqttdriver.New(autopaho.ClientConfig{
@@ -73,6 +75,7 @@ var brokers = map[string]broker{
 		command: []string{"nats-server", "-c", "/broker.conf"},
 		port:    "4222",
 		missed:  true,
+		longest: 3_500,
 		codec:   driver.JSON,
 		program: func(b broker) driver.Driver {
 			opts := []nats.Option{nats.ReconnectWait(10 * time.Millisecond), nats.ReconnectJitter(5*time.Millisecond, 0)}
@@ -91,7 +94,9 @@ func onEach(t *testing.T, f func(t *testing.T, b broker)) {
 		t.Run(kind, func(t *testing.T) {
 			t.Parallel()
 			b.name = docker(t, append([]string{
-				"run", "-d", "--label", "threepio", "-p", "127.0.0.1::" + b.port, b.image,
+				"run", "-d", "--label", "threepio", "-p", "127.0.0.1::" + b.port,
+				"--sysctl", "net.ipv4.tcp_wmem=4096 16384 131072", // so that much of what the broker sends has to wait there
+				b.image,
 				"sh", "-c", `printf %s "$0" >/broker.conf; while :; do test -e /tmp/down || "$@"; sleep 0.01; done`, b.config,
 			}, b.command...)...)
 			t.Cleanup(func() { docker(t, "rm", "-f", "-v", b.name) })
@@ -207,8 +212,8 @@ func TestShortStandstill(t *testing.T) {
 		defer sub.Close()
 
 		sent, notSent := 0, map[int]bool{}
-		send := func() error {
-			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+		send := func(limit time.Duration) error {
+			ctx, cancel := context.WithTimeout(t.Context(), limit)
 			defer cancel()
 			sent++
 			err := publisher.Send(ctx, &photo{sent, make([]byte, 500_000)})
@@ -216,11 +221,15 @@ func TestShortStandstill(t *testing.T) {
 			return err
 		}
 		docker(t, "pause", b.name)
+		const short = 50 * time.Millisecond        // of which encoding it can take 20
 		for len(notSent) < 5 || !notSent[sent-4] { // until there is no room for a while
-			_ = send()
+			_ = send(short)
 		}
 		docker(t, "unpause", b.name)
-		require.Eventually(t, func() bool { return send() == nil }, 10*time.Second, time.Millisecond)
+		for range 5 {
+			_ = send(short) // while there comes to be some
+		}
+		require.NoError(t, send(10*time.Second))
 
 		for last := 0; last < sent; {
 			select {
@@ -237,9 +246,16 @@ func TestShortStandstill(t *testing.T) {
 
 // A network can come to a standstill that nobody is told of. What is sent or called then
 // ends with its context all the same, although the client libraries take none for that. In
-// the end the driver notices, says so, and is back when the network is.
+// the end the driver notices, says so, and is back when the network is. That goes for a program
+// that only reads as well, and so has nothing that could get stuck.
 func TestStandstill(t *testing.T) {
 	onEach(t, func(t *testing.T, b broker) {
+		reads := make(chan string, 100)
+		b.node(t, func(n *threepio.Node) {
+			n.Hooks.Failing = func(threepio.Endpoint, error) { reads <- "failing" }
+			n.Hooks.Recovered = func(threepio.Endpoint) { reads <- "recovered" }
+			threepio.NewState(n, threepio.Topic[reading]{Name: "greenhouse/humidity"}, threepio.NeverStale)
+		})
 		var (
 			photo       *threepio.Publisher[[]byte]
 			temperature *threepio.Publisher[reading]
@@ -258,11 +274,13 @@ func TestStandstill(t *testing.T) {
 		})
 		hears := func(what string) {
 			t.Helper()
-			select {
-			case s := <-said:
-				require.Equal(t, what, s)
-			case <-time.After(30 * time.Second):
-				require.Fail(t, "nobody says "+what)
+			for _, said := range []chan string{said, reads} {
+				select {
+				case s := <-said:
+					require.Equal(t, what, s)
+				case <-time.After(30 * time.Second):
+					require.Fail(t, "nobody says "+what)
+				}
 			}
 		}
 		ends := func(f func(ctx context.Context) error) error {
@@ -338,6 +356,69 @@ func TestDetails(t *testing.T) {
 				return len(sub.C) > 0
 			}, 10*time.Second, 10*time.Millisecond)
 			require.Equal(t, 1, (<-sub.C).Value.N)
+		})
+
+		t.Run("a program hears what it sends once it has begun to read", func(t *testing.T) {
+			topic := threepio.Topic[reading]{Name: "cellar/temperature"}
+			var sends *threepio.Publisher[reading]
+			var stream *threepio.Stream[reading]
+			b.node(t, func(n *threepio.Node) { sends, stream = threepio.NewPublisher(n, topic), threepio.NewStream(n, topic) })
+			for i := range 20 {
+				sub, err := stream.Subscribe(1)
+				require.NoError(t, err)
+				require.NoError(t, sends.Send(t.Context(), &reading{i}))
+				require.Equal(t, i, next(t, sub).Value.N)
+				require.NoError(t, sub.Close())
+			}
+		})
+
+		t.Run("the longest names are none too long", func(t *testing.T) {
+			parts := make([]string, 190)
+			for i := range parts {
+				parts[i] = strings.Repeat("x", b.longest/len(parts)-1)
+			}
+			name := strings.Join(parts, "/")
+			name += strings.Repeat("x", b.longest-len(name))
+			var asks *threepio.Client[reading, reading]
+			var sends *threepio.Publisher[reading]
+			var last *threepio.State[reading]
+			b.node(t, func(n *threepio.Node) {
+				valve := threepio.Procedure[reading, reading]{Name: name}
+				threepio.Handle(n, valve, func(_ context.Context, r *reading) (*reading, error) { return r, nil })
+				asks = threepio.NewClient(n, valve, 10*time.Second)
+				sends = threepio.NewPublisher(n, threepio.Topic[reading]{Name: name})
+				last = threepio.NewState(n, threepio.Topic[reading]{Name: name}, threepio.NeverStale)
+			})
+			r, err := asks.Call(t.Context(), &reading{1})
+			require.NoError(t, err)
+			require.Equal(t, 1, r.N)
+			require.NoError(t, sends.Send(t.Context(), &reading{2}))
+			require.Eventually(t, func() bool { r, ok := last.Get(); return ok && r.N == 2 }, 10*time.Second, time.Millisecond)
+		})
+
+		// Mosquitto holds it back if something else still waits for the network by then.
+		t.Run("the last message comes, however much comes before it", func(t *testing.T) {
+			if !b.retains {
+				t.Skip("nobody has it")
+			}
+			photo := threepio.Topic[[]byte]{Name: "cellar/photo", Retained: true}
+			door := threepio.Topic[reading]{Name: "cellar/door", Retained: true}
+			var photos *threepio.Publisher[[]byte]
+			var doors *threepio.Publisher[reading]
+			var kept, last *threepio.State[reading]
+			b.node(t, func(n *threepio.Node) {
+				photos, doors = threepio.NewPublisher(n, photo), threepio.NewPublisher(n, door)
+				kept = threepio.NewState(n, door, threepio.NeverStale)
+			})
+			large := make([]byte, 1_000_000)
+			require.NoError(t, photos.Send(t.Context(), &large))
+			require.NoError(t, doors.Send(t.Context(), &reading{1}))
+			require.Eventually(t, func() bool { _, ok := kept.Get(); return ok }, 10*time.Second, time.Millisecond)
+			b.node(t, func(n *threepio.Node) {
+				threepio.NewState(n, photo, threepio.NeverStale)
+				last = threepio.NewState(n, door, threepio.NeverStale)
+			})
+			require.Eventually(t, func() bool { _, ok := last.Get(); return ok }, 10*time.Second, time.Millisecond)
 		})
 
 		// To MQTT, greenhouse/# is the greenhouse as well.

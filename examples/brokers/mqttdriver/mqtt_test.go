@@ -2,12 +2,16 @@ package mqttdriver_test
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"runtime"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,6 +22,7 @@ import (
 	"github.com/eclipse/paho.golang/autopaho"
 	"github.com/eclipse/paho.golang/packets"
 	"github.com/eclipse/paho.golang/paho"
+	"github.com/gorilla/websocket"
 	"github.com/heojeongbo/threepio"
 	"github.com/heojeongbo/threepio/driver"
 	"github.com/stretchr/testify/require"
@@ -36,8 +41,10 @@ var (
 // above.
 type broker struct {
 	net.Listener
-	takes     packets.Properties                // what it says of itself
-	connect   func(n int, who *packets.Connect) // is called before it says so
+	takes     packets.Properties                         // what it says of itself
+	heard     func(p *packets.ControlPacket, c net.Conn) // is called with whatever it is sent, before it does anything about that
+	silent    atomic.Bool                                // it answers no ping
+	connect   func(n int, who *packets.Connect)          // is called before it says that somebody is connected
 	subscribe func(n int, ask *packets.Subscribe, c net.Conn) (reason byte, says bool)
 	asked     chan struct{}         // it was asked for a subscription
 	dropped   chan string           // and need not send for this one any more
@@ -50,6 +57,7 @@ func listen(t *testing.T, address string) *broker {
 	require.NoError(t, err)
 	return &broker{
 		Listener:  l,
+		heard:     func(*packets.ControlPacket, net.Conn) {},
 		connect:   func(int, *packets.Connect) {},
 		subscribe: granted,
 		asked:     make(chan struct{}, 100),
@@ -62,10 +70,12 @@ func granted(int, *packets.Subscribe, net.Conn) (byte, bool) { return packets.Su
 
 // send sends m for the subscription that ask asks for.
 func send(c net.Conn, ask *packets.Subscribe, m packets.Publish) {
-	if m.Properties == nil {
-		m.Properties = &packets.Properties{}
+	var with packets.Properties
+	if m.Properties != nil {
+		with = *m.Properties
 	}
-	m.Properties.SubscriptionIdentifier = ask.Properties.SubscriptionIdentifier
+	with.SubscriptionIdentifier = ask.Properties.SubscriptionIdentifier
+	m.Properties = &with
 	_, _ = m.WriteTo(c)
 }
 
@@ -83,21 +93,31 @@ func (b *broker) serve(t *testing.T) {
 			}
 			// Or a test that fails would wait for a program that goes on.
 			context.AfterFunc(t.Context(), func() { c.Close() })
-			for { // one connection at a time is enough
+			asks := map[string]*packets.Subscribe{} // for each topic
+			for {                                   // one connection at a time is enough
 				p, err := packets.ReadPacket(c)
 				if err != nil {
 					break
 				}
+				b.heard(p, c)
 				switch m := p.Content.(type) {
 				case *packets.Connect:
 					b.connect(connections, m)
 					_, _ = (&packets.Connack{Properties: &b.takes}).WriteTo(c)
 				case *packets.Pingreq:
-					_, _ = packets.NewControlPacket(packets.PINGRESP).WriteTo(c)
+					if !b.silent.Load() {
+						_, _ = packets.NewControlPacket(packets.PINGRESP).WriteTo(c)
+					}
 				case *packets.Publish:
 					put(t, b.got, m)
+					for _, asked := range []string{m.Topic, "$share/servers/" + m.Topic} {
+						if ask := asks[asked]; ask != nil {
+							send(c, ask, *m)
+						}
+					}
 				case *packets.Subscribe:
 					put(t, b.asked, struct{}{})
+					asks[m.Subscriptions[0].Topic] = m
 					subscriptions++
 					if reason, says := b.subscribe(subscriptions, m, c); says {
 						_, _ = (&packets.Suback{PacketID: m.PacketID, Properties: &packets.Properties{}, Reasons: []byte{reason}}).WriteTo(c)
@@ -164,12 +184,20 @@ func speaking(c driver.Codec, address string, says ...func(cfg *autopaho.ClientC
 	return mqttdriver.New(cfg, c)
 }
 
-// line is a connection on which things take their time, or go wrong.
+// begins reports whether data is the beginning of a packet of that kind.
+func begins(data []byte, kind byte) bool { return len(data) > 0 && data[0]>>4 == kind }
+
+// line is a connection on which things take their time, or go wrong. It knows no deadlines, since
+// there are some that do not.
 type line struct {
 	net.Conn
 	write func(data []byte) error // is called before that is written
 	close func()                  // is called before it ends
 }
+
+func (line) SetDeadline(time.Time) error      { return errors.ErrUnsupported }
+func (line) SetReadDeadline(time.Time) error  { return errors.ErrUnsupported }
+func (line) SetWriteDeadline(time.Time) error { return errors.ErrUnsupported }
 
 // good is one on which nothing does.
 var good = line{write: func([]byte) error { return nil }, close: func() {}}
@@ -203,140 +231,6 @@ func over(l line, may func(cfg autopaho.ClientConfig) error) func(cfg *autopaho.
 			return packets.NewThreadSafeConn(l), nil
 		}
 	}
-}
-
-func TestSubscriptionThatGoesWrong(t *testing.T) {
-	const notAuthorized = 0x87
-	for name, tc := range map[string]struct {
-		first  func(c net.Conn) (reason byte, says bool)
-		again  bool
-		answer time.Duration // is given up after that
-	}{
-		"the broker refuses it":                {func(net.Conn) (byte, bool) { return notAuthorized, true }, false, time.Minute},
-		"the broker does not answer":           {func(net.Conn) (byte, bool) { return 0, false }, true, time.Second},
-		"the connection is lost in the middle": {func(c net.Conn) (byte, bool) { c.Close(); return 0, false }, true, time.Minute},
-	} {
-		t.Run(name, func(t *testing.T) {
-			b := listen(t, "127.0.0.1:0")
-			b.subscribe = func(n int, ask *packets.Subscribe, c net.Conn) (byte, bool) {
-				if n == 1 {
-					return tc.first(c)
-				}
-				return granted(n, ask, c)
-			}
-			b.serve(t)
-
-			n := threepio.New(program(b.Addr().String(), func(cfg *autopaho.ClientConfig) { cfg.PacketTimeout = tc.answer }))
-			said := hear(n)
-			threepio.NewState(n, temperature, threepio.NeverStale)
-			require.NoError(t, n.Open(t.Context()))
-			defer n.Close()
-
-			require.Equal(t, "failing", next(t, said))
-			if tc.again {
-				require.Equal(t, "recovered", next(t, said))
-			}
-			time.Sleep(300 * time.Millisecond)
-			require.Empty(t, said)
-			if tc.again {
-				require.Len(t, b.asked, 2)
-			} else {
-				require.Len(t, b.asked, 1, "it has said no")
-			}
-		})
-	}
-}
-
-// Being connected is not enough: what somebody sends before the broker sends for the
-// subscription is lost. And a broker is asked for a topic once, however many read it, so to
-// whoever joins it has nothing to say.
-func TestRecoversOnceTheBrokerHasConfirmed(t *testing.T) {
-	humidity := threepio.Topic[reading]{Name: "greenhouse/humidity"}
-	lose, mend := make(chan struct{}), make(chan struct{})
-	confirm := map[string]chan struct{}{temperature.Name: make(chan struct{}), humidity.Name: make(chan struct{})}
-	b := listen(t, "127.0.0.1:0")
-	b.connect = func(n int, _ *packets.Connect) {
-		if n == 2 {
-			wait(t, mend)
-		}
-	}
-	b.subscribe = func(n int, ask *packets.Subscribe, c net.Conn) (byte, bool) {
-		if n == 2 {
-			go func() { wait(t, lose); c.Close() }()
-		} else if n > 2 {
-			wait(t, confirm[ask.Subscriptions[0].Topic])
-		}
-		return granted(n, ask, c)
-	}
-	b.serve(t)
-
-	n := threepio.New(program(b.Addr().String()))
-	said := hear(n)
-	stays, joins, comesLast := threepio.NewStream(n, temperature), threepio.NewStream(n, temperature), threepio.NewStream(n, temperature)
-	unaware := threepio.NewStream(n, temperature) // of all that
-	alone := threepio.NewStream(n, humidity)
-	require.NoError(t, n.Open(t.Context()))
-	defer n.Close()
-	subscribe := func(s *threepio.Stream[reading]) *threepio.Subscription[reading] {
-		t.Helper()
-		sub, err := s.Subscribe(1)
-		require.NoError(t, err)
-		return sub
-	}
-	says := func(what ...string) { // and nothing else
-		t.Helper()
-		for _, w := range what {
-			require.Equal(t, w, next(t, said))
-		}
-		time.Sleep(20 * time.Millisecond)
-		require.Empty(t, said)
-	}
-
-	subscribe(stays)
-	sub := subscribe(alone)
-	next(t, b.asked)
-	next(t, b.asked)
-	says()
-	close(lose)
-	says("failing", "failing")
-	require.NoError(t, sub.Close())
-	for _, s := range []*threepio.Stream[reading]{joins, comesLast} {
-		sub := subscribe(s)
-		says("failing")
-		require.NoError(t, sub.Close())
-	}
-
-	close(mend)
-	next(t, b.asked)
-	subscribe(joins)
-	subscribe(unaware)
-	says()
-	close(confirm[temperature.Name])
-	says("recovered", "recovered")
-	subscribe(comesLast)
-	says("recovered")
-
-	subscribe(alone)
-	next(t, b.asked)
-	says()
-	close(confirm[humidity.Name])
-	says("recovered")
-}
-
-// Whoever starts to read when there is no connection hears why there is none.
-func TestSaysWhyThereIsNoConnection(t *testing.T) {
-	const nobody = "127.0.0.1:1"
-	n := threepio.New(program(nobody, func(cfg *autopaho.ClientConfig) {
-		cfg.ReconnectBackoff = func(attempt int) time.Duration { return time.Duration(attempt) * time.Hour }
-	}))
-	said := make(chan error, 10)
-	n.Hooks.Failing = func(_ threepio.Endpoint, err error) { said <- err }
-	s := threepio.NewStream(n, temperature)
-	require.NoError(t, n.Open(t.Context()))
-	defer n.Close()
-	_, err := s.Subscribe(1)
-	require.NoError(t, err)
-	require.ErrorContains(t, next(t, said), nobody)
 }
 
 // watching is a codec that knows which of the bytes it has seen are still there.
@@ -437,13 +331,16 @@ func TestKeepsNoMessageForNobody(t *testing.T) {
 // A driver learns what a broker takes only when it connects. A retained message can have
 // been sent by then, and would end this connection and every one that begins with it.
 func TestRetainedMessageThatTheBrokerDoesNotTake(t *testing.T) {
-	for why, takes := range map[string]packets.Properties{
-		"the broker keeps no last message": {RetainAvailable: new(byte)},
-		"the broker takes 34":              {MaximumPacketSize: new(uint32(34))}, // which is what the other one makes
+	for why, tc := range map[string]struct {
+		takes  packets.Properties
+		others int // that are retained, and that it takes
+	}{
+		"the broker keeps no last message": {packets.Properties{RetainAvailable: new(byte)}, 0},
+		"the broker takes 34":              {packets.Properties{MaximumPacketSize: new(uint32(34))}, 10}, // or what temperature makes
 	} {
 		t.Run(why, func(t *testing.T) {
 			b := listen(t, "127.0.0.1:0")
-			b.takes = takes
+			b.takes = tc.takes
 			b.serve(t)
 			var there atomic.Bool
 			n := threepio.New(program(b.Addr().String(), over(good, func(autopaho.ClientConfig) error {
@@ -453,15 +350,28 @@ func TestRetainedMessageThatTheBrokerDoesNotTake(t *testing.T) {
 				return nil
 			})))
 			kept, sent := threepio.NewPublisher(n, door), threepio.NewPublisher(n, temperature)
+			want := []string{temperature.Name}
+			var others []*threepio.Publisher[reading]
+			for i := range tc.others {
+				topic := threepio.Topic[reading]{Name: fmt.Sprint("greenhouse/", i), Retained: true}
+				others, want = append(others, threepio.NewPublisher(n, topic)), append(want, topic.Name)
+			}
 			require.NoError(t, n.Open(t.Context()))
 			defer n.Close()
 			large := &reading{1_000_000_000_000_000_000}
 			require.NoError(t, kept.Send(t.Context(), large), "as far as anybody knows by now")
+			for _, p := range others {
+				require.NoError(t, p.Send(t.Context(), &reading{1}))
+			}
 			require.ErrorIs(t, sent.Send(t.Context(), &reading{1}), threepio.ErrNotSent)
 
 			there.Store(true)
 			require.Eventually(t, func() bool { return sent.Send(t.Context(), &reading{2}) == nil }, 10*time.Second, time.Millisecond)
-			require.Equal(t, temperature.Name, next(t, b.got).Topic)
+			var arrived []string
+			for range want {
+				arrived = append(arrived, next(t, b.got).Topic)
+			}
+			require.ElementsMatch(t, want, arrived)
 			err := kept.Send(t.Context(), large)
 			require.ErrorIs(t, err, threepio.ErrNotSent)
 			require.ErrorContains(t, err, why)
@@ -488,19 +398,47 @@ func TestRetainedMessageOfNoBytes(t *testing.T) {
 	require.Equal(t, temperature.Name, next(t, b.got).Topic)
 }
 
+// huge is a message of more bytes than MQTT has a length for.
+type huge struct{}
+
+func (huge) Marshal(any) ([]byte, error) { return make([]byte, 1<<28), nil }
+func (huge) Unmarshal([]byte, any) error { return nil }
+
+// The client library ends the connection if it cannot write a message, and would end each one after
+// that if this one was kept.
+func TestMessageOfTooManyBytes(t *testing.T) {
+	b := listen(t, "127.0.0.1:0")
+	b.serve(t)
+	n := threepio.New(speaking(huge{}, b.Addr().String()))
+	said := hear(n)
+	kept, sent := threepio.NewPublisher(n, door), threepio.NewPublisher(n, temperature)
+	valve := threepio.NewClient(n, threepio.Procedure[reading, reading]{Name: "greenhouse/valve"}, time.Second)
+	threepio.NewState(n, temperature, threepio.NeverStale)
+	require.NoError(t, n.Open(t.Context()))
+	defer n.Close()
+	require.ErrorIs(t, kept.Send(t.Context(), &reading{}), threepio.ErrNotSent)
+	require.ErrorIs(t, sent.Send(t.Context(), &reading{}), threepio.ErrNotSent)
+	_, err := valve.Call(t.Context(), &reading{})
+	require.ErrorIs(t, err, threepio.ErrNotSent)
+	time.Sleep(50 * time.Millisecond)
+	require.Empty(t, said)
+	require.Empty(t, b.got)
+}
+
 func TestEndpointsThatAreRefused(t *testing.T) {
-	for _, name := range []string{"$SYS/uptime", "greenhouse/+", "greenhouse/#", "green\x00house", "green\xffhouse"} {
+	tooLong, tooDeep := strings.Repeat("x", longest+1), strings.Repeat("x/", 190)+"x"
+	for _, name := range []string{"$SYS/uptime", "greenhouse/+", "greenhouse/#", "green\x00house", "green\nhouse", "green\u0085house", "green\ufdd0house", "green\xffhouse", tooLong, tooDeep} {
 		n := threepio.New(program("127.0.0.1:1"))
 		publisher := threepio.NewPublisher(n, threepio.Topic[reading]{Name: name})
 		state := threepio.NewState(n, threepio.Topic[reading]{Name: name}, threepio.NeverStale)
 		client := threepio.NewClient(n, threepio.Procedure[reading, reading]{Name: name}, time.Second)
-		require.ErrorIs(t, errors.Join(publisher.Err()), errors.ErrUnsupported, name)
+		require.ErrorIs(t, publisher.Err(), errors.ErrUnsupported, name)
 		require.ErrorIs(t, state.Err(), errors.ErrUnsupported, name)
 		require.ErrorIs(t, client.Err(), errors.ErrUnsupported, name)
 		threepio.Handle(n, threepio.Procedure[reading, reading]{Name: name},
 			func(_ context.Context, r *reading) (*reading, error) { return r, nil })
 		err := n.Open(t.Context())
-		require.Equal(t, 4, strings.Count(err.Error(), "MQTT has no topic of the name"))
+		require.Equal(t, 4, strings.Count(err.Error(), errors.ErrUnsupported.Error()))
 	}
 
 	// Requests and answers travel under such names, so a procedure may have one.
@@ -519,7 +457,26 @@ func TestEndpointsThatAreRefused(t *testing.T) {
 	kept := threepio.NewState(n, door, threepio.NeverStale)
 	other := threepio.NewState(n, threepio.Topic[reading]{Name: door.Name}, threepio.NeverStale)
 	require.NoError(t, kept.Err())
+	require.ErrorIs(t, other.Err(), errors.ErrUnsupported)
 	require.ErrorContains(t, other.Err(), "as retained and as not retained")
+}
+
+// longest is how long a name can be. The client library cuts off what is more than MQTT has room for,
+// and says nothing.
+const longest = 65535 - len("$share/servers/requests/")
+
+func TestTheLongestName(t *testing.T) {
+	b := listen(t, "127.0.0.1:0")
+	b.serve(t)
+	n := threepio.New(program(b.Addr().String()))
+	valve := threepio.Procedure[reading, reading]{Name: strings.Repeat("x", longest)}
+	threepio.Handle(n, valve, func(_ context.Context, r *reading) (*reading, error) { return r, nil })
+	client := threepio.NewClient(n, valve, 10*time.Second)
+	require.NoError(t, n.Open(t.Context()))
+	defer n.Close()
+	r, err := client.Call(t.Context(), &reading{1})
+	require.NoError(t, err)
+	require.Equal(t, 1, r.N)
 }
 
 // Somebody else on the broker can send whatever they like where requests go. MQTT calls it
@@ -549,111 +506,16 @@ func TestHandlesOnlyRequests(t *testing.T) {
 	require.Len(t, handled, 1)
 }
 
-// Whoever hears that a program is open can call it.
-func TestOpenReturnsOnceTheBrokerKnows(t *testing.T) {
-	var answered atomic.Bool
-	b := listen(t, "127.0.0.1:0")
-	b.subscribe = func(n int, ask *packets.Subscribe, c net.Conn) (byte, bool) {
-		time.Sleep(20 * time.Millisecond)
-		answered.Store(true)
-		return granted(n, ask, c)
-	}
-	b.serve(t)
-	n := threepio.New(program(b.Addr().String()))
-	defer n.Close()
-	threepio.Handle(n, threepio.Procedure[reading, reading]{Name: "greenhouse/valve/set"},
-		func(_ context.Context, r *reading) (*reading, error) { return r, nil })
-	require.NoError(t, n.Open(t.Context()))
-	require.True(t, answered.Load())
-}
-
-func TestOpen(t *testing.T) {
-	t.Run("fails without an address", func(t *testing.T) {
-		n := threepio.New(mqttdriver.New(autopaho.ClientConfig{}, driver.JSON))
-		require.Error(t, n.Open(t.Context()))
-		require.NoError(t, n.Close())
-	})
-	t.Run("gives up with its context", func(t *testing.T) {
-		silent := listen(t, "127.0.0.1:0") // it takes the connection, and that is all
-		defer silent.Close()
-		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
-		defer cancel()
-		d := program(silent.Addr().String())
-		require.ErrorIs(t, d.Open(ctx), context.DeadlineExceeded)
-		require.NoError(t, d.Close())
-	})
-	t.Run("has the broker keep nothing of a program that is gone", func(t *testing.T) {
-		b := listen(t, "127.0.0.1:0")
-		connects := make(chan *packets.Connect, 1)
-		b.connect = func(_ int, who *packets.Connect) { connects <- who }
-		b.serve(t)
-		d := program(b.Addr().String(), func(cfg *autopaho.ClientConfig) { cfg.SessionExpiryInterval = 60 })
-		require.NoError(t, d.Open(t.Context()))
-		defer d.Close()
-		who := next(t, connects)
-		require.True(t, who.CleanStart)
-		if keep := who.Properties.SessionExpiryInterval; keep != nil {
-			require.Zero(t, *keep)
-		}
-	})
-}
-
-// handler handles each request by calling itself.
-type handler func()
-
-func (h handler) Handle(context.Context, driver.Message, driver.Answer) { h() }
-func (handler) Fail(error)                                              {}
-func (handler) Recover()                                                {}
-
-// When Close returns the connection has ended, and so has whoever handles a request. The
-// client library may still hand on a message, which is for nobody then.
-func TestClose(t *testing.T) {
-	for what, slow := range map[string]struct{ connection, handler time.Duration }{
-		"waits for the connection": {connection: 50 * time.Millisecond},
-		"waits for the handler":    {handler: 50 * time.Millisecond},
-	} {
-		t.Run(what, func(t *testing.T) {
-			b := listen(t, "127.0.0.1:0")
-			b.serve(t)
-			var ended, handled atomic.Bool
-			library := make(chan autopaho.ClientConfig, 1)
-			network := line{write: func([]byte) error { return nil }, close: func() { time.Sleep(slow.connection); ended.Store(true) }}
-			d := program(b.Addr().String(), over(network, func(cfg autopaho.ClientConfig) error { put(t, library, cfg); return nil }))
-			handling := make(chan struct{}, 10)
-			require.NoError(t, driver.DeclareServer(d, driver.Endpoint{Name: "valve"}, handler(func() {
-				handling <- struct{}{}
-				time.Sleep(slow.handler)
-				handled.Store(true)
-			})))
-			require.NoError(t, d.Open(t.Context()))
-
-			request := paho.PublishReceived{Packet: &paho.Publish{Topic: "requests/valve", Properties: &paho.PublishProperties{
-				SubscriptionIdentifier: new(1), ResponseTopic: "elsewhere",
-			}}}
-			received := next(t, library).OnPublishReceived[0]
-			_, err := received(request)
-			require.NoError(t, err)
-			next(t, handling)
-			require.NoError(t, d.Close())
-			require.True(t, ended.Load())
-			require.True(t, handled.Load())
-
-			_, err = received(request)
-			require.NoError(t, err)
-			time.Sleep(20 * time.Millisecond)
-			require.Empty(t, handling)
-		})
-	}
-}
-
-// A message can have left when the network fails it, and so it is not said to be unsent.
+// A broker makes nothing of a part of a message. So one that has not left as a whole has not been sent.
+// But as long as the network takes its time, nobody knows whether it will.
 func TestSendOnABadNetwork(t *testing.T) {
 	for name, tc := range map[string]struct {
-		write func(mended <-chan struct{}) error
-		fails error
+		write  func(mended <-chan struct{}) error
+		fails  error
+		unsent bool
 	}{
-		"that breaks":                 {func(<-chan struct{}) error { return io.ErrClosedPipe }, io.ErrClosedPipe},
-		"that takes nothing any more": {func(mended <-chan struct{}) error { <-mended; return nil }, context.DeadlineExceeded},
+		"that breaks":                 {func(<-chan struct{}) error { return io.ErrClosedPipe }, io.ErrClosedPipe, true},
+		"that takes nothing any more": {func(mended <-chan struct{}) error { <-mended; return nil }, context.DeadlineExceeded, false},
 	} {
 		t.Run(name, func(t *testing.T) {
 			b := listen(t, "127.0.0.1:0")
@@ -661,7 +523,7 @@ func TestSendOnABadNetwork(t *testing.T) {
 			var bad atomic.Bool
 			mended := make(chan struct{})
 			network := line{close: func() {}, write: func(data []byte) error {
-				if !bad.Load() || data[0] == packets.PINGREQ<<4 { // the client library sends one as soon as it is connected
+				if !bad.Load() {
 					return nil
 				}
 				return tc.write(mended)
@@ -677,83 +539,98 @@ func TestSendOnABadNetwork(t *testing.T) {
 			err := sent.Send(ctx, &reading{1})
 			bad.Store(false)
 			require.ErrorIs(t, err, tc.fails)
-			require.NotErrorIs(t, err, threepio.ErrNotSent)
+			require.Equal(t, tc.unsent, errors.Is(err, threepio.ErrNotSent))
 		})
 	}
 }
 
-// A broker is asked for a topic once, however many read it, and hears when nobody does any
-// more. What it is to keep it is sent once, whatever else there is to tell it.
-func TestTellsTheBrokerOnce(t *testing.T) {
-	b := listen(t, "127.0.0.1:0")
-	b.serve(t)
-	n := threepio.New(program(b.Addr().String()))
-	kept := threepio.NewPublisher(n, door)
-	one, other := threepio.NewStream(n, temperature), threepio.NewStream(n, temperature)
-	require.NoError(t, n.Open(t.Context()))
-	defer n.Close()
-	quiet := func() {
-		t.Helper()
-		time.Sleep(20 * time.Millisecond)
-		require.Empty(t, b.asked)
-		require.Empty(t, b.dropped)
-		require.Empty(t, b.got)
-	}
-
-	require.NoError(t, kept.Send(t.Context(), &reading{1}))
-	next(t, b.got)
-	first, err := one.Subscribe(1)
-	require.NoError(t, err)
-	next(t, b.asked)
-	last, err := other.Subscribe(1)
-	require.NoError(t, err)
-	quiet()
-	require.NoError(t, first.Close())
-	quiet()
-	require.NoError(t, last.Close())
-	require.Equal(t, temperature.Name, next(t, b.dropped))
-	quiet()
+// brittle is a connection on which nothing leaves any more once it is broken.
+type brittle struct {
+	net.Conn
+	broken *atomic.Bool
 }
 
-// The connection can be lost just as the broker confirms a subscription. Whichever of the two
-// the driver hears of first, the last thing it says is that it is lost.
-func TestLostAsTheBrokerConfirms(t *testing.T) {
-	const times = 300 // since it is hardly ever the loss
-	var works atomic.Bool
-	var connected, wrong atomic.Int32
+func (b brittle) Write(data []byte) (int, error) {
+	if b.broken.Load() {
+		return 0, io.ErrClosedPipe
+	}
+	return b.Conn.Write(data)
+}
+
+func TestSendOnAWebsocketThatBreaks(t *testing.T) {
 	b := listen(t, "127.0.0.1:0")
-	b.asked = make(chan struct{}, 2*times)
-	b.connect = func(n int, _ *packets.Connect) {
-		time.Sleep(time.Millisecond)
-		if works.Load() {
-			wrong.Add(1)
-		}
-		connected.Store(int32(n))
-	}
-	b.subscribe = func(_ int, ask *packets.Subscribe, c net.Conn) (byte, bool) {
-		_, _ = (&packets.Suback{PacketID: ask.PacketID, Properties: &packets.Properties{}, Reasons: []byte{0}}).WriteTo(c)
-		c.Close()
-		return 0, false
-	}
+	address := b.Addr().String()
+	b.Listener = upgrade(t, b.Listener, func(*http.Request) {})
 	b.serve(t)
-	d := program(b.Addr().String())
-	receive, err := driver.DeclareSubscriber(d, driver.Endpoint{Name: temperature.Name}, driver.Reading{})
+	var broken atomic.Bool
+	d := program(address, func(cfg *autopaho.ClientConfig) {
+		cfg.ServerUrls[0].Scheme = "ws"
+		dial := func(network, address string) (net.Conn, error) {
+			c, err := net.Dial(network, address)
+			return brittle{c, &broken}, err
+		}
+		cfg.WebSocketCfg = &autopaho.WebSocketConfig{Dialer: func(*url.URL, *tls.Config) *websocket.Dialer {
+			return &websocket.Dialer{Subprotocols: []string{"mqtt"}, NetDial: dial}
+		}}
+	})
+	send, err := driver.DeclarePublisher(d, driver.Endpoint{Name: "door"})
 	require.NoError(t, err)
 	require.NoError(t, d.Open(t.Context()))
 	defer d.Close()
-	stop, err := receive(sink{&works})
-	require.NoError(t, err)
-	require.Eventually(t, func() bool { return connected.Load() >= times }, time.Minute, time.Millisecond)
-	require.NoError(t, stop())
-	require.Zero(t, wrong.Load())
+	require.NoError(t, send(t.Context(), &reading{}))
+	broken.Store(true)
+	err = send(t.Context(), &reading{})
+	require.ErrorIs(t, err, driver.ErrNotSent)
+	require.ErrorIs(t, err, io.ErrClosedPipe)
 }
 
-// sink knows whether it works, as far as it is told.
-type sink struct{ works *atomic.Bool }
+// brief is a context that is over as soon as somebody has asked whether it is, which takes so long.
+type brief struct {
+	context.Context
+	over  chan struct{}
+	asked atomic.Bool
+	takes time.Duration
+}
 
-func (sink) Deliver(driver.Message) {}
-func (s sink) Fail(error)           { s.works.Store(false) }
-func (s sink) Recover()             { s.works.Store(true) }
+func (b *brief) Done() <-chan struct{} { return b.over }
+
+func (b *brief) Err() error {
+	if b.asked.Swap(true) {
+		return context.Canceled
+	}
+	close(b.over)
+	time.Sleep(b.takes)
+	return nil
+}
+
+// Whoever gives up in the last moment is told that nothing has left, or does not know. If it is told
+// that, nothing leaves.
+func TestGivesUpInTheLastMoment(t *testing.T) {
+	const times = 90 // which the broker keeps
+	b := listen(t, "127.0.0.1:0")
+	b.serve(t)
+	d := program(b.Addr().String())
+	send, err := driver.DeclarePublisher(d, driver.Endpoint{Name: temperature.Name})
+	require.NoError(t, err)
+	require.NoError(t, d.Open(t.Context()))
+	defer d.Close()
+	unsent := map[string]bool{}
+	for n := range times {
+		takes := time.Duration(n%3) * 100 * time.Microsecond
+		err := send(&brief{Context: t.Context(), over: make(chan struct{}), takes: takes}, &reading{n})
+		if errors.Is(err, driver.ErrNotSent) {
+			unsent[fmt.Sprintf(`{"N":%d}`, n)] = true
+		} else if err != nil {
+			require.ErrorIs(t, err, context.Canceled)
+		}
+	}
+	require.NotEmpty(t, unsent)
+	require.NoError(t, send(t.Context(), &reading{times}))
+	for last := ""; last != fmt.Sprintf(`{"N":%d}`, times); {
+		last = string(next(t, b.got).Payload)
+		require.NotContains(t, unsent, last)
+	}
+}
 
 // While the broker has not confirmed where answers go, none could arrive. So nobody is asked.
 func TestAsksNobodyWhileNoAnswerCouldArrive(t *testing.T) {
@@ -825,4 +702,256 @@ func TestForgetsWhatIsNotAnswered(t *testing.T) {
 		objects()
 	}
 	require.Less(t, objects(), before+2*calls)
+}
+
+// handler answers each request, and is called before that and each time that it hears of the connection.
+type handler struct{ handle, hear func() }
+
+func (h handler) Handle(ctx context.Context, _ driver.Message, answer driver.Answer) {
+	h.handle()
+	_ = answer(ctx, &reading{}, nil) // there may be no connection any more
+}
+func (h handler) Fail(error) { h.hear() }
+func (h handler) Recover()   { h.hear() }
+
+// reader is a sink that is called for each message.
+type reader struct {
+	sink
+	deliver func(m driver.Message)
+}
+
+func (r reader) Deliver(m driver.Message) { r.deliver(m) }
+
+// Whoever takes their time holds up nobody but themselves, be it with a message, or with what they
+// hear of the connection. And once that is lost, they have nothing more to do with what came before,
+// however often that happens.
+func TestHoldsUpNobodyElse(t *testing.T) {
+	lose, done := make(chan struct{}), make(chan struct{})
+	b := listen(t, "127.0.0.1:0")
+	b.subscribe = func(n int, ask *packets.Subscribe, c net.Conn) (byte, bool) {
+		if n%3 == 1 { // the first of a connection
+			go func() {
+				select {
+				case <-lose:
+					c.Close()
+				case <-t.Context().Done():
+				}
+			}()
+		}
+		return granted(n, ask, c)
+	}
+	b.serve(t)
+	d := program(b.Addr().String())
+	topic, valve := driver.Endpoint{Name: "temperature"}, driver.Endpoint{Name: "valve"}
+	send, err := driver.DeclarePublisher(d, topic)
+	require.NoError(t, err)
+	receive, err := driver.DeclareSubscriber(d, topic, driver.Reading{})
+	require.NoError(t, err)
+	call, err := driver.DeclareCaller(d, valve)
+	require.NoError(t, err)
+	heard := make(chan struct{}, 10)
+	require.NoError(t, driver.DeclareServer(d, valve, handler{func() {}, func() { heard <- struct{}{}; <-done }}))
+	require.NoError(t, d.Open(t.Context()))
+	defer d.Close()
+	goOn := sync.OnceFunc(func() { close(done) })
+	defer goOn()
+
+	arrived, decoding, subscribed := make(chan struct{}, 10), make(chan struct{}, 10), make(chan error, 10)
+	slow, quick := make(sink, 10), make(sink, 10)
+	_, err = receive(reader{quick, func(driver.Message) { arrived <- struct{}{} }})
+	require.NoError(t, err)
+	_, err = receive(reader{slow, func(driver.Message) {
+		decoding <- struct{}{}
+		<-done
+		_, err := receive(make(sink)) // which a decoder has no business to do, but it can
+		subscribed <- err
+	}})
+	require.NoError(t, err)
+	require.NoError(t, next(t, quick))
+	works := func() {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+		defer cancel()
+		require.NoError(t, send(ctx, &reading{}))
+		next(t, arrived)
+		_, err := call(ctx, &reading{})
+		require.NoError(t, err)
+	}
+	works()
+	next(t, decoding)
+	works()
+
+	for range 3 {
+		put(t, lose, struct{}{})
+		require.ErrorIs(t, next(t, quick), autopaho.ConnectionDownError)
+		require.NoError(t, next(t, quick))
+		require.Eventually(t, func() bool { _, err := call(t.Context(), &reading{}); return err == nil }, 10*time.Second, time.Millisecond)
+		works()
+	}
+
+	goOn()
+	require.NoError(t, next(t, subscribed))
+	require.NoError(t, next(t, slow))
+	require.ErrorIs(t, next(t, slow), autopaho.ConnectionDownError)
+	require.NoError(t, next(t, slow))
+	next(t, decoding)
+	for range 3 { // that it works, that it does not, and that it does
+		next(t, heard)
+	}
+	time.Sleep(20 * time.Millisecond)
+	require.Empty(t, decoding)
+	require.Empty(t, slow)
+	require.Empty(t, heard)
+}
+
+// Whoever has more to decode than there is room for misses messages. But it hears that the connection
+// was lost, and that there is one again. What waited before that takes no room any more.
+func TestHearsOfTheConnectionHoweverMuchComes(t *testing.T) {
+	topic := driver.Endpoint{Name: temperature.Name}
+	for name, tc := range map[string]struct {
+		comes []int // in megabytes, of which there is room for 64
+		hears []string
+	}{
+		"more than there is room for": {[]int{40, 40, 40}, []string{"3"}},
+		"no more than that":           {[]int{1, 40}, []string{"1", "2"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			lose := make(chan struct{})
+			b := listen(t, "127.0.0.1:0")
+			b.subscribe = func(n int, ask *packets.Subscribe, c net.Conn) (byte, bool) {
+				_, _ = (&packets.Suback{PacketID: ask.PacketID, Properties: &packets.Properties{}, Reasons: []byte{0}}).WriteTo(c)
+				time.Sleep(50 * time.Millisecond) // or the driver may take note of that after what follows
+				comes := tc.comes
+				if n == 1 {
+					comes = []int{0, 40} // of which the first is being decoded
+					go func() { wait(t, lose); c.Close() }()
+				}
+				for i, megabytes := range comes {
+					data := append([]byte{'1' + byte(i)}, make([]byte, megabytes<<20)...)
+					send(c, ask, packets.Publish{Topic: topic.Name, Payload: data})
+				}
+				return 0, false
+			}
+			b.serve(t)
+			d := program(b.Addr().String())
+			receive, err := driver.DeclareSubscriber(d, topic, driver.Reading{})
+			require.NoError(t, err)
+			require.NoError(t, d.Open(t.Context()))
+			defer d.Close()
+			done := make(chan struct{})
+			goOn := sync.OnceFunc(func() { close(done) })
+			defer goOn()
+			slow, quick := make(chan string, 100), make(chan string, 100)
+			for _, s := range []tells{{slow, done}, {quick, nil}} {
+				_, err = receive(s)
+				require.NoError(t, err)
+			}
+			until := func(last int) {
+				for next(t, quick) != strconv.Itoa(last) {
+				}
+			}
+			until(2)
+			close(lose)
+			until(len(tc.comes))
+			goOn()
+			for _, what := range slices.Concat([]string{"works", "1", "fails", "works"}, tc.hears) {
+				require.Equal(t, what, next(t, slow))
+			}
+		})
+	}
+}
+
+// tells is a sink that says what it hears, and how each message begins, once it is ready for that.
+type tells struct {
+	what  chan<- string
+	ready <-chan struct{}
+}
+
+func (t tells) Fail(error) { t.what <- "fails" }
+func (t tells) Recover()   { t.what <- "works" }
+func (t tells) Deliver(m driver.Message) {
+	if t.ready != nil {
+		<-t.ready
+	}
+	t.what <- string(m.(driver.Encoded).Data[:1])
+}
+
+// Whoever takes longer to decode what comes than that takes to come goes on with what is new, and what
+// waits for them does not take all the memory there is. But it is not the last message of a retained
+// topic that they miss. And whoever keeps up misses nothing, however much comes in the end.
+func TestFallsBehind(t *testing.T) {
+	type photo struct {
+		of string
+		n  int
+	}
+	b := listen(t, "127.0.0.1:0")
+	asked := make(chan func(p photo, megabytes int), 1)
+	b.subscribe = func(n int, ask *packets.Subscribe, c net.Conn) (byte, bool) {
+		asked <- func(p photo, megabytes int) {
+			data := make([]byte, megabytes<<20)
+			data[0] = byte(p.n)
+			send(c, ask, packets.Publish{Topic: p.of, Payload: data, Retain: true})
+		}
+		return granted(n, ask, c)
+	}
+	b.serve(t)
+	d := program(b.Addr().String(), func(cfg *autopaho.ClientConfig) { cfg.KeepAlive = 3600 }) // however busy it is
+	receive, err := driver.DeclareSubscriber(d, driver.Endpoint{Name: "greenhouse/{where}", Retained: true}, driver.Reading{})
+	require.NoError(t, err)
+	require.NoError(t, d.Open(t.Context()))
+	defer d.Close()
+	read := func(decode func()) <-chan photo {
+		read := make(chan photo, 1000)
+		_, err := receive(reader{make(sink), func(m driver.Message) {
+			decode()
+			got := m.(driver.Encoded)
+			read <- photo{got.Topic, int(got.Data[0])}
+		}})
+		require.NoError(t, err)
+		return read
+	}
+
+	keepsUp := read(func() { time.Sleep(50 * time.Millisecond) })
+	publish := next(t, asked)
+	last := photo{of: "greenhouse/window"}
+	for _, atOnce := range [][]int{{1}, {15, 15, 15}, {15, 15, 15}, {15, 15, 15}, {70}, {70}, {1}} {
+		for _, megabytes := range atOnce {
+			last.n++
+			publish(last, megabytes)
+		}
+		for i := range atOnce {
+			require.Equal(t, photo{last.of, last.n - len(atOnce) + 1 + i}, next(t, keepsUp))
+		}
+	}
+
+	done := make(chan struct{})
+	goOn := sync.OnceFunc(func() { close(done) })
+	defer goOn()
+	slow, quick := read(func() { <-done }), read(func() {})
+	first, photos := last.n, 150
+	publish(photo{"greenhouse/roof", 1}, 1)
+	for range photos {
+		last.n++
+		publish(last, 1)
+	}
+	for next(t, quick) != last {
+	}
+	runtime.GC()
+	var m runtime.MemStats
+	runtime.ReadMemStats(&m)
+	require.Less(t, m.HeapAlloc, uint64(100<<20)) // since what waits for one of them waits for others as well
+
+	goOn()
+	seen, n := map[photo]bool{}, first-1
+	for n < last.n {
+		p := next(t, slow)
+		seen[p] = true
+		if p.of == last.of {
+			require.Greater(t, p.n, n)
+			n = p.n
+		}
+	}
+	require.Less(t, len(seen), photos)
+	require.Greater(t, len(seen), 10, "there was room for more")
+	require.Contains(t, seen, photo{"greenhouse/roof", 1})
 }

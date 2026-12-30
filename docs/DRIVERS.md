@@ -165,7 +165,10 @@ on as it is.
 A client library that has one connection for everybody knows no deadline either, and one
 that ended a write in the middle would have to end the connection. So leave the write to
 a goroutine, and wait for that or for `ctx`. Whoever comes next waits until it is done,
-and so overtakes nothing. [`mqttdriver`](../examples/brokers/mqttdriver/mqtt.go) and
+and so overtakes nothing. Such a library also writes something of its own now and then, and
+what has to wait for that can be given up meanwhile. So wait until the connection is free, look
+at `ctx`, and only then hand over the message.
+[`mqttdriver`](../examples/brokers/mqttdriver/mqtt.go) and
 [`natsdriver`](../examples/brokers/natsdriver/nats.go) do that in `publish`.
 
 ## Receive
@@ -206,7 +209,11 @@ for sub := range d.subs {
 ```
 
 That is safe because `Deliver` returns quickly: it decodes, and never waits for
-the program. Decoding can run code of the program, though. It is
+the program. But quickly can be a millisecond, and more messages than one may be waiting. If
+other topics, requests or answers come in by the same goroutine, let a queue for each
+subscription take that, and a goroutine for whoever has something in theirs.
+
+Decoding can run code of the program, though. It is
 [not supposed to](../README.md#whose-a-message-is) send or call anything there, but one
 day somebody will, and then this lock is held. So nothing that sends waits for it here. In
 a driver where it has to, it gives up when its `ctx` ends, like whoever waits for a write.
@@ -306,7 +313,8 @@ has stopped every subscription and waited for every call and every answer, so
 there is nothing else to take care of.
 
 A client library that sends in the background has: what it has taken may not have
-left when `Close` is called. Most of them have a flush or a drain for that.
+left when `Close` is called. Most of them have a flush or a drain for that. On a network that
+stands still that never ends, so give it some seconds and no more.
 
 ## Lose the connection
 
@@ -319,6 +327,18 @@ The last message of a retained topic is the exception. Often it is the only one,
 sent as the program starts. So `Send` takes it, and the driver keeps it and begins
 every connection with it, since the broker may have been started again and know
 nothing any more.
+
+If a client library connects again by itself, look up what it does with what it was writing
+when the network broke. One that drops it and goes on may drop a subscription, and nobody hears
+of that. If so, have it make one connection and no more, and make the next one yourself.
+
+A network can also stand still, and nobody is told. So ask the broker now and then whether it
+is there, and end the connection once nothing has come from it for a while. That need not be the
+answer: on a slow network it comes behind all that the broker has sent before, and the question
+behind all that the driver has. So take whatever comes in for one, wait as much longer as the
+network holds up what the driver writes, and have the system keep little of that, since nobody is
+told how long it waits there. Otherwise a large message ends the connection, and if it is
+retained, the next one begins with it.
 
 A program that only waits hears nothing of all this, unless the driver says so: with
 `Fail`, to every sink and handler, when it notices that the connection is lost, and
@@ -448,6 +468,50 @@ test of its own for that:
   sent to a name of its own.
 - Keeping the last message of a retained topic for those who join others, and never letting
   go of it. Once the last of them has left it is old, and takes up room.
+- Leaving it to a client library to subscribe again. It takes a network that breaks just as it
+  writes, such as in [`link_test.go`](../examples/brokers/natsdriver/link_test.go), to see that
+  one of them never hears anything any more, and is said to work.
+- Having a message overtake a subscription that the program has begun before it, since each has
+  a goroutine of its own. Whoever then calls something may not hear what comes of that. Try it
+  without the race detector as well, which can be slow enough to hide it.
+- Sending a request before the broker has confirmed the subscription that the answer comes in by.
+  If it refuses that, somebody acts on the request and the caller never hears of it. Until then
+  such a call is `ErrNotSent`.
+- Sending what was given up behind something that the client library writes by itself, such as
+  to ask whether the broker is there. That takes a network that stands still just then.
+- Ending a connection while something comes in. The system may then throw away what it has yet
+  to send. Have the broker answer once more before that, since it has read by then what came
+  first.
+- Leaving what was written on a connection to the system once that is over. It goes on trying to
+  send it for a minute or more, and then it can arrive after what was sent on the next one. So have
+  it drop that with `SetLinger(0)` when you give up a connection, or have waited for long enough in
+  `Close`. That takes a network that is gone for a while with nobody told, and a program that goes
+  on sending, or is started again.
+- Ending a connection as soon as something cannot be written. The broker may have said why before it
+  ended it, and nobody has read that yet.
+- Connecting again at once if the last connection was a short one. Two programs that go by the
+  same name end each other's, as fast as they can.
+- Giving up a connection since the broker does not answer in time, although the network is only
+  slow. That takes one that carries 100 KB a second, and a message of some megabytes in each
+  direction. Count from when something has come, and not from when the client library reads on: that
+  may wait until something large has left.
+- Giving up a connection since the program itself has stood still, as on a virtual machine that was
+  paused. The broker has said nothing for all that time, but nobody has asked it. That takes a program
+  that is stopped for longer than the driver waits for an answer, and then goes on.
+- Counting on a deadline of a connection that the program makes. One by way of SSH knows none,
+  and says so in an error that is easy to miss. Nor does a `Read` on it end once it is closed, for
+  as long as the network stands still.
+- Beginning each connection with a retained message that the broker ends it for. It may be too
+  large, or on a topic that the program may not send to.
+- Taking it that the last message of each topic comes, since the broker has confirmed the
+  subscriptions. Mosquitto can hold one back while another one is on its way. That takes one that is
+  larger than what the system keeps, such as in
+  [`brokers_test.go`](../examples/brokers/brokers_test.go).
+- Having one goroutine tell everybody that the connection is lost, or is back. Whoever takes
+  their time with that, or with a message, then holds up all the others. So does a callback of
+  the client library that is the program's own.
+- Telling somebody who takes their time of each connection that was lost meanwhile. What they
+  hear is past, and ever older. Drop what is over.
 - Leaving it to the client library how much it queues of what arrives. If a message takes
   longer to decode than the next one takes to come, the queue grows to whatever the library
   has for that, such as 64 MB. Each of them passes for new when it is delivered.

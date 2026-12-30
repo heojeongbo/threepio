@@ -29,6 +29,9 @@ func NewStream[T any](n *Node, t Topic[T], opts ...Option) *Stream[T] {
 // On a retained topic it first queues the last message, of each topic if the
 // name is a pattern, which takes room for as many.
 //
+// It does not wait for the transport, which can take a moment to begin. What is
+// sent in that moment may not arrive, even if this program sends it.
+//
 // The first subscription starts receiving the topic and the last to close stops
 // it, so every one has to be closed. If the transport cannot start, that is the error
 // here and not in that of [Node.Open], and the next Subscribe tries again.

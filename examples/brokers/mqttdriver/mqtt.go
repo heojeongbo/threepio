@@ -8,19 +8,22 @@
 package mqttdriver
 
 import (
-	"cmp"
+	"bytes"
 	"context"
 	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/eclipse/paho.golang/autopaho"
+	"github.com/eclipse/paho.golang/packets"
 	"github.com/eclipse/paho.golang/paho"
 	"github.com/heojeongbo/threepio/driver"
 )
@@ -29,30 +32,44 @@ type mqtt struct {
 	cfg   autopaho.ClientConfig
 	codec driver.Codec
 
-	conn    *autopaho.ConnectionManager
-	broker  atomic.Pointer[paho.ConnackProperties] // what it takes, once it has said so
-	cancel  context.CancelFunc                     // ends conn and run
-	working sync.WaitGroup                         // run, and a goroutine for each request and each write
-	changed chan struct{}                          // has room for one: there is something to tell the broker
-	tried   func()                                 // says that the first attempt to connect came to something
+	// These are set by Open.
+	conn   *autopaho.ConnectionManager
+	cancel context.CancelFunc // ends run, which ends conn
+	tried  func()             // says that the first attempt to connect came to something
+
+	// working are the goroutines of the driver: one that tells the broker who has come or gone, one
+	// that gives it what is kept, and one for whoever is being told something, for each request and
+	// for each write.
+	working sync.WaitGroup
 
 	// These grow only before Open.
 	subs   []*subscription
 	topics map[string]*topic // by what the broker calls them
 	inbox  *inbox            // nil if the program calls nothing
 
-	// mu is held while a message is delivered, so that stopping a subscription waits for one
-	// in progress. Send and Call do without it, since a sink may come to use them.
-	mu     sync.Mutex
-	down   error                 // why there is no connection, once an attempt has failed
-	asked  map[int]*subscription // what the broker was asked for on this one, by subscription.id
-	lastID int
-
-	// writing is taken to send, which whoever waits for it can give up. It guards kept, the
-	// last message of each retained topic.
+	// writing is taken by whoever writes something, which whoever waits for it can give up. It guards
+	// kept, the last message of each retained topic.
 	writing chan struct{}
-	kept    map[string]*paho.Publish
-	fresh   atomic.Bool // the broker was not given them on this connection
+	kept    map[string]*retained
+
+	// mu guards the rest, and what there is to tell whom. It is held neither while somebody is told
+	// that, who may be busy for long, nor while something is written.
+	mu       sync.Mutex
+	link     *link                   // nil while there is no connection
+	down     error                   // why there is none
+	blamed   bool                    // the broker has ended the last one for something that it was sent
+	takes    *paho.ConnackProperties // what the broker takes, once it has said so
+	changed  []*subscription         // who has come or gone, and the broker has yet to hear of
+	changing chan struct{}           // has room for one, which says that somebody has
+	asked    map[int]*subscription   // what the broker was asked for on this one, by subscription.id
+	lastID   int
+	owes     bool // it may hold back the last message of a topic that it was asked for
+}
+
+// retained is the last message of a retained topic.
+type retained struct {
+	*paho.Publish
+	on *link // that has brought it to the broker
 }
 
 var (
@@ -63,151 +80,34 @@ var (
 )
 
 // New returns a driver that connects as cfg says: where the broker is, what the program is
-// called there, how it proves that, and how long to wait between two attempts. The session
-// and the callbacks are for the driver to set. Messages travel as c encodes them.
+// called there, how it proves that, and how long to wait between two attempts. Messages travel
+// as c encodes them.
+//
+// The session, the callbacks for messages and connections and the PingHandler are for the driver to
+// set, and nobody calls a PublishHook. A connection is given up once nothing has moved on it for one
+// and a half times KeepAlive, which is 5 seconds if cfg does not say, and up to 5 seconds later if it
+// took long for something to leave just before.
+//
+// If the program makes its connections itself, with AttemptConnection, they are to keep little of
+// what is written before the network takes it. The driver has the system keep 128 KB of it. And
+// nobody may wait on one any more once it is closed, as [net.Conn] says.
 func New(cfg autopaho.ClientConfig, c driver.Codec) driver.Driver {
 	return &mqtt{
-		cfg:     cfg,
-		codec:   c,
-		changed: make(chan struct{}, 1),
-		topics:  map[string]*topic{},
-		asked:   map[int]*subscription{},
-		writing: make(chan struct{}, 1),
-		kept:    map[string]*paho.Publish{},
+		cfg:      cfg,
+		codec:    c,
+		topics:   map[string]*topic{},
+		writing:  make(chan struct{}, 1),
+		kept:     map[string]*retained{},
+		down:     autopaho.ConnectionDownError,
+		changing: make(chan struct{}, 1),
+		asked:    map[int]*subscription{},
 	}
-}
-
-// Open implements [driver.Driver]. It waits for the first attempt to connect, so that a
-// program can send and call right away, but not for one that succeeds.
-func (d *mqtt) Open(ctx context.Context) (err error) {
-	cfg := d.cfg
-	cfg.ConnectTimeout = cmp.Or(cfg.ConnectTimeout, 2*time.Second)
-	cfg.KeepAlive = cmp.Or(cfg.KeepAlive, 5) // or nobody notices a network that has gone quiet
-	cfg.CleanStartOnInitialConnection = true
-	cfg.SessionExpiryInterval = 0
-	cfg.OnConnectionUp = func(_ *autopaho.ConnectionManager, ack *paho.Connack) { d.connected(ack) }
-	cfg.OnConnectionDown = func() bool { d.apart(autopaho.ConnectionDownError); return true }
-	cfg.OnConnectError = d.apart
-	cfg.OnPublishReceived = []func(paho.PublishReceived) (bool, error){d.received}
-
-	tried := make(chan struct{})
-	d.tried = sync.OnceFunc(func() { close(tried) })
-	running, cancel := context.WithCancel(context.Background())
-	if d.conn, err = autopaho.NewConnection(running, cfg); err != nil {
-		cancel()
-		return err
-	}
-	d.cancel = cancel
-	d.working.Go(func() { d.run(running) })
-	select {
-	case <-tried:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
-// Close implements [driver.Driver].
-func (d *mqtt) Close() error {
-	if d.conn == nil {
-		return nil // it was never opened
-	}
-	d.cancel()
-	<-d.conn.Done()
-	d.mu.Lock()
-	d.forgotten() // so that what may still arrive, as the client library says, is for nobody
-	d.mu.Unlock()
-	d.working.Wait()
-	clear(d.kept) // the program may hold on to what it has declared, and that to the driver
-	return nil
-}
-
-// connected has run tell the broker everything.
-func (d *mqtt) connected(ack *paho.Connack) {
-	d.broker.Store(ack.Properties)
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.down = nil
-	d.fresh.Store(true)
-	d.wake()
-}
-
-// apart tells whoever listens that there is no connection, and why.
-func (d *mqtt) apart(err error) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	d.down = err
-	d.forgotten()
-	for _, s := range d.subs {
-		s.Fail(err)
-	}
-	d.tried()
-}
-
-// forgotten is for when the broker has forgotten all that it was asked for.
-func (d *mqtt) forgotten() {
-	for _, s := range d.subs {
-		d.forget(s)
-	}
-}
-
-// forget is for when the broker sends nothing more for s. What came last may no longer be
-// the last when somebody wants it again, and the broker sends that then.
-func (d *mqtt) forget(s *subscription) {
-	delete(d.asked, s.id)
-	s.confirmed = false
-	clear(s.last)
-}
-
-func (d *mqtt) wake() {
-	select {
-	case d.changed <- struct{}{}:
-	default: // it is about to look anyway
-	}
-}
-
-// run tells the broker whatever there is to tell, until ctx ends.
-func (d *mqtt) run(ctx context.Context) {
-	var again <-chan time.Time
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-d.changed:
-		case <-again:
-		}
-		again = nil
-		// The next connection starts anew, so a lost one is nothing to ask again on.
-		if err := d.tell(ctx); err != nil && !errors.Is(err, autopaho.ConnectionDownError) {
-			again = time.After(100 * time.Millisecond)
-		}
-		d.tried()
-	}
-}
-
-// tell returns an error if telling it again may help.
-func (d *mqtt) tell(ctx context.Context) error {
-	if d.fresh.Swap(false) {
-		d.restore(ctx)
-	}
-	add, drop := d.changes()
-	if len(drop) > 0 {
-		// If this fails, the broker may go on sending what nobody hears.
-		_, _ = d.conn.Unsubscribe(ctx, &paho.Unsubscribe{Topics: drop})
-	}
-	errs := make([]error, len(add))
-	var asking sync.WaitGroup
-	for i, s := range add {
-		asking.Go(func() { errs[i] = d.ask(ctx, s) })
-	}
-	asking.Wait()
-	return errors.Join(errs...)
 }
 
 // subscription is something the broker is asked for, and who hears what it sends.
 type subscription struct {
 	listener
-	options paho.SubscribeOptions
+	options packets.SubOptions
 	wanted  bool
 
 	// id is what the broker puts on all it sends for this. A message on a topic that two of
@@ -223,63 +123,17 @@ type subscription struct {
 	last map[string]driver.Message
 }
 
-// listener is somebody who hears what the broker sends. It is told with mu held.
+// listener is somebody who hears what the broker sends. mu is held, so it does not take its time.
 type listener interface {
 	receive(m *paho.Publish)
 	Fail(err error)
 	Recover()
 }
 
-func (d *mqtt) subscribe(l listener, wanted bool, options paho.SubscribeOptions) *subscription {
+func (d *mqtt) subscribe(l listener, wanted bool, options packets.SubOptions) *subscription {
 	s := &subscription{listener: l, options: options, wanted: wanted}
 	d.subs = append(d.subs, s)
 	return s
-}
-
-// changes returns what the broker has yet to be asked for, and what it need not send any
-// more.
-func (d *mqtt) changes() (add []*subscription, drop []string) {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	for _, s := range d.subs {
-		switch asked := d.asked[s.id] == s; {
-		case s.wanted && !asked:
-			d.lastID++
-			s.id = d.lastID
-			d.asked[s.id] = s
-			add = append(add, s)
-		case !s.wanted && asked:
-			d.forget(s)
-			drop = append(drop, s.options.Topic)
-		}
-	}
-	return add, drop
-}
-
-// ask asks the broker for s, and tells its listener what came of it. An error means that
-// asking again may help.
-func (d *mqtt) ask(ctx context.Context, s *subscription) error {
-	ack, err := d.conn.Subscribe(ctx, &paho.Subscribe{
-		Properties:    &paho.SubscribeProperties{SubscriptionIdentifier: &s.id},
-		Subscriptions: []paho.SubscribeOptions{s.options},
-	})
-	if err != nil && ack != nil {
-		err = fmt.Errorf("the broker refuses it: %s", cmp.Or(ack.Properties.ReasonString, ack.Packet().Reason(0)))
-	}
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	switch {
-	case err != nil:
-		d.forget(s)
-		s.Fail(err)
-	case d.asked[s.id] == s: // the connection has not been lost since
-		s.confirmed = true
-		s.Recover()
-	}
-	if ack != nil {
-		return nil // whatever the broker says is final
-	}
-	return err
 }
 
 // received hands on what arrives. It is called by one goroutine at a time.
@@ -303,6 +157,18 @@ func (d *mqtt) message(m *paho.Publish) driver.Message {
 // be a request to the procedure of the same name.
 const requests, answers = "requests/", "answers/"
 
+// shared is what the driver asks the broker for to serve a procedure, but for its name. With that
+// each request is for one of the programs that serve it.
+const shared = "$share/servers/" + requests
+
+// longest is how many bytes a name can have, for MQTT to have a length for all that the driver
+// makes of it.
+const longest = math.MaxUint16 - len(shared)
+
+// deepest is how many parts a name can have. A broker may end the connection if there are 200, and
+// the driver adds a few.
+const deepest = 190
+
 func reserved(name string) bool {
 	return strings.HasPrefix(name, requests) || strings.HasPrefix(name, answers)
 }
@@ -317,10 +183,16 @@ func asTopic(name string) (string, error) {
 
 // asFilter returns what MQTT calls a name, or a pattern.
 func asFilter(name string) (string, error) {
-	if strings.HasPrefix(name, "$") || strings.ContainsAny(name, "+#\x00") || !utf8.ValidString(name) {
+	switch {
+	case len(name) > longest:
+		return "", fmt.Errorf("MQTT has no topic with a name of %d bytes: %w", len(name), errors.ErrUnsupported)
+	case strings.HasPrefix(name, "$"), !utf8.ValidString(name), strings.ContainsFunc(name, unnamable):
 		return "", fmt.Errorf("MQTT has no topic of the name %q: %w", name, errors.ErrUnsupported)
 	}
 	parts := strings.Split(name, "/")
+	if len(parts) > deepest {
+		return "", fmt.Errorf("a broker may take no name of %d parts: %w", len(parts), errors.ErrUnsupported)
+	}
 	for i, p := range parts {
 		switch {
 		case strings.HasSuffix(p, "...}"):
@@ -330,6 +202,12 @@ func asFilter(name string) (string, error) {
 		}
 	}
 	return strings.Join(parts, "/"), nil
+}
+
+// unnamable reports whether r cannot be in a name. MQTT allows a broker to end the connection for
+// most of these, and then each one after it would end like that.
+func unnamable(r rune) bool {
+	return r == '+' || r == '#' || unicode.IsControl(r) || unicode.Is(unicode.Noncharacter_Code_Point, r)
 }
 
 // DeclarePublisher implements [driver.Publisher].
@@ -349,73 +227,91 @@ func (d *mqtt) DeclarePublisher(ep driver.Endpoint) (driver.Send, error) {
 
 // publish hands m to the network, unless it has been given up by now.
 //
-// A network that takes nothing any more keeps the client library waiting, whatever ctx says.
-// So a goroutine does it, which whoever has given up leaves to that. Nothing else is written
-// before it is done, and so nothing overtakes what was given up.
+// A network that takes nothing any more keeps whoever writes waiting, whatever ctx says. So a
+// goroutine does it, and whoever gives up once it has begun leaves it to that. Nothing else is
+// written before it is done, and so nothing overtakes what was given up. And there is one of them,
+// however many give up.
 func (d *mqtt) publish(ctx context.Context, m *paho.Publish) error {
+	packet, err := encode(m.Packet(), len(m.Topic)+len(m.Payload))
+	if err != nil {
+		return driver.NotSent(err) // since it is more than MQTT can say
+	}
 	select {
 	case d.writing <- struct{}{}:
 	case <-ctx.Done():
 		return driver.NotSent(ctx.Err())
 	}
-	if err := cmp.Or(ctx.Err(), d.refusal(m)); err != nil { // even if it was its turn as well
-		<-d.writing
-		return driver.NotSent(err)
-	}
-	if m.Retain {
-		d.kept[m.Topic] = m
-	}
+	var decided atomic.Bool // whether it is written, by whoever comes first
 	written := make(chan error, 1)
 	d.working.Go(func() {
 		defer func() { <-d.writing }()
-		_, err := d.conn.Publish(ctx, m)
-		written <- err
+		k, why := d.tell() // so that whoever has come by now hears what comes of m
+		if k != nil || m.Retain {
+			why = d.refusal(m, len(packet))
+		}
+		if why != nil {
+			written <- driver.NotSent(why)
+		} else if ctx.Err() == nil && decided.CompareAndSwap(false, true) {
+			written <- d.write(k, m, packet)
+		}
 	})
 	select {
 	case err := <-written:
-		switch {
-		case m.Retain:
-			return nil // if it is lost with the connection, the next one begins with it
-		case errors.Is(err, autopaho.ConnectionDownError):
-			return driver.NotSent(err)
-		}
 		return err
 	case <-ctx.Done():
+		if decided.CompareAndSwap(false, true) {
+			return driver.NotSent(ctx.Err())
+		}
 		return ctx.Err()
 	}
 }
 
-// refusal says why the broker would not take m, as far as it has said so. If m is sent all
-// the same, that ends the connection, and each one after it if m is kept.
-func (d *mqtt) refusal(m *paho.Publish) error {
-	if m.Retain && len(m.Payload) == 0 {
-		return errors.New("MQTT keeps no message of no bytes: that is how it is told to forget the last one")
-	}
-	takes := d.broker.Load()
-	if takes == nil {
-		return nil // there was no connection yet
-	}
-	if m.Retain && !takes.RetainAvailable {
-		return errors.New("the broker keeps no last message")
-	}
-	if limit := takes.MaximumPacketSize; limit != nil {
-		if size, _ := m.Packet().WriteTo(io.Discard); size > int64(*limit) {
-			return fmt.Errorf("it makes %d bytes, and the broker takes %d", size, *limit)
+// write has k bring the broker the packet of m. Whoever calls it has the turn.
+func (d *mqtt) write(k *link, m *paho.Publish, packet []byte) error {
+	if m.Retain {
+		d.kept[m.Topic] = &retained{m, k}
+		if k != nil {
+			_, _ = k.Write(packet)
 		}
+		return nil // if it is lost with the connection, the next one begins with it
 	}
-	return nil
+	n, err := k.Write(packet)
+	if n < len(packet) {
+		return driver.NotSent(k.lost()) // since a broker can make nothing of a part
+	}
+	return err
 }
 
-// restore gives the broker what is kept. It may have been sent while there was no
-// connection, and a broker that was started again knows nothing any more.
-func (d *mqtt) restore(ctx context.Context) {
-	d.writing <- struct{}{}
-	defer func() { <-d.writing }()
-	for _, m := range d.kept {
-		if d.refusal(m) == nil { // or it was sent before the broker could say so
-			_, _ = d.conn.Publish(ctx, m) // if this fails, the next connection begins with it
-		}
+// encode returns the bytes of a packet, which are a few more than size.
+func encode(p io.WriterTo, size int) ([]byte, error) {
+	out := bytes.NewBuffer(make([]byte, 0, size+100))
+	_, err := p.WriteTo(out)
+	return out.Bytes(), err
+}
+
+// refusal returns why m is not to be sent, as far as the broker has said what it takes. If it were
+// sent all the same, that would end the connection, and each one after it if m is kept.
+func (d *mqtt) refusal(m *paho.Publish, size int) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	switch {
+	case m.Properties != nil && m.Properties.ResponseTopic != "" && !d.inbox.open:
+		return errors.New("no answer could arrive")
+	case m.Retain && len(m.Payload) == 0:
+		return errors.New("MQTT keeps no message of no bytes: that is how it is told to forget the last one")
+	case m.Retain && d.takes != nil && !d.takes.RetainAvailable:
+		return errors.New("the broker keeps no last message")
 	}
+	return d.tooLarge(size)
+}
+
+// tooLarge returns an error if the broker has said that it takes no packet of so many bytes. mu is
+// held.
+func (d *mqtt) tooLarge(size int) error {
+	if d.takes == nil || d.takes.MaximumPacketSize == nil || int64(size) <= int64(*d.takes.MaximumPacketSize) {
+		return nil
+	}
+	return fmt.Errorf("it makes %d bytes, and the broker takes %d", size, *d.takes.MaximumPacketSize)
 }
 
 // topic is a listener for all that the program reads by one name, or pattern. They share
@@ -427,18 +323,46 @@ type topic struct {
 	readers map[*reader]struct{}
 }
 
-type reader struct{ driver.Sink }
+// backlog is how many bytes wait at most for a reader who takes longer to decode them than they
+// take to come.
+const backlog = 64 << 20
 
 func (t *topic) receive(m *paho.Publish) {
 	if reserved(m.Topic) || !driver.Match(t.name, m.Topic) {
 		return // to MQTT, # is requests and answers as well, and a/# is also a
 	}
+	if t.last != nil && len(m.Payload) == 0 {
+		delete(t.last, m.Topic)
+		return // since that is how MQTT says that the last one is to be forgotten
+	}
 	msg := t.d.message(m)
+	size := len(m.Topic) + cap(m.Payload) + 100 // about
+	for r := range t.readers {
+		if r.size > 0 && r.size+size > backlog {
+			r.forget() // to go on with what is new
+			t.catchUp(r)
+		}
+		r.put(news{tell: func() { r.do(func(s driver.Sink) { s.Deliver(msg) }) }, size: size})
+	}
 	if t.last != nil {
 		t.last[m.Topic] = msg
 	}
-	for r := range t.readers {
-		r.Deliver(msg)
+}
+
+// leave has r hear nothing more.
+func (t *topic) leave(r *reader) {
+	t.d.mu.Lock()
+	defer t.d.mu.Unlock()
+	delete(t.readers, r)
+	r.forget()
+	t.wanted = len(t.readers) > 0
+	t.d.change(t.subscription)
+}
+
+// catchUp has r hear the last messages, if they are retained.
+func (t *topic) catchUp(r *reader) {
+	for _, msg := range t.last {
+		r.put(news{tell: func() { r.do(func(s driver.Sink) { s.Deliver(msg) }) }})
 	}
 }
 
@@ -454,6 +378,88 @@ func (t *topic) Recover() {
 	}
 }
 
+// reader is a subscription of the program.
+type reader struct {
+	mailbox
+
+	// telling is held while the sink is called, so that stopping waits for that.
+	telling sync.Mutex
+	sink    driver.Sink // nil once it has stopped, so that nothing holds on to it
+}
+
+func (r *reader) do(f func(s driver.Sink)) {
+	r.telling.Lock()
+	defer r.telling.Unlock()
+	if r.sink != nil {
+		f(r.sink)
+	}
+}
+
+func (r *reader) Fail(err error) { r.instead(func() { r.do(func(s driver.Sink) { s.Fail(err) }) }) }
+func (r *reader) Recover()       { r.put(news{tell: func() { r.do(driver.Sink.Recover) }, stays: true}) }
+
+func (r *reader) stop() {
+	r.telling.Lock()
+	defer r.telling.Unlock()
+	r.sink = nil
+}
+
+// mailbox has what there is to tell somebody who may take their time with it. So a goroutine tells
+// them, and holds no lock that anybody else waits for. The mu of the driver guards it.
+type mailbox struct {
+	d       *mqtt
+	waiting []news
+	size    int  // of all of it
+	busy    bool // there is a goroutine
+}
+
+type news struct {
+	tell  func()
+	size  int  // in bytes, unless they are kept anyway
+	stays bool // it is no message, and there is always room for it
+}
+
+func (b *mailbox) put(n news) {
+	b.waiting = append(b.waiting, n)
+	b.size += n.size
+	if b.busy {
+		return
+	}
+	b.busy = true
+	b.d.working.Go(func() {
+		for tell := b.next(); tell != nil; tell = b.next() {
+			tell()
+		}
+	})
+}
+
+// instead has somebody told next that something is wrong, whatever else there was to tell. If they
+// take longer than that lasts, they would hear more and more of what is over.
+func (b *mailbox) instead(tell func()) {
+	b.waiting, b.size = nil, 0
+	b.put(news{tell: tell, stays: true})
+}
+
+// next takes out what comes next. It is called without mu.
+func (b *mailbox) next() (tell func()) {
+	b.d.mu.Lock()
+	defer b.d.mu.Unlock()
+	if len(b.waiting) == 0 {
+		b.busy = false
+		return nil
+	}
+	n := b.waiting[0]
+	b.waiting[0] = news{} // or it would be kept for as long as others wait
+	b.waiting = b.waiting[1:]
+	b.size -= n.size
+	return n.tell
+}
+
+// forget drops the messages that wait.
+func (b *mailbox) forget() {
+	b.waiting, b.size = slices.DeleteFunc(b.waiting, func(n news) bool { return !n.stays }), 0
+}
+
 // DeclareSubscriber implements [driver.Subscriber]. It has no use for r: a broker sends
 // whatever there is.
 func (d *mqtt) DeclareSubscriber(ep driver.Endpoint, _ driver.Reading) (driver.Receive, error) {
@@ -464,7 +470,7 @@ func (d *mqtt) DeclareSubscriber(ep driver.Endpoint, _ driver.Reading) (driver.R
 	t := d.topics[filter]
 	if t == nil {
 		t = &topic{d: d, name: ep.Name, readers: map[*reader]struct{}{}}
-		t.subscription = d.subscribe(t, false, paho.SubscribeOptions{Topic: filter})
+		t.subscription = d.subscribe(t, false, packets.SubOptions{Topic: filter})
 		if ep.Retained {
 			t.last = map[string]driver.Message{}
 		} else {
@@ -473,10 +479,10 @@ func (d *mqtt) DeclareSubscriber(ep driver.Endpoint, _ driver.Reading) (driver.R
 		d.topics[filter] = t
 	}
 	if ep.Retained != (t.last != nil) {
-		return nil, errors.New("the program reads the same as retained and as not retained")
+		return nil, fmt.Errorf("the program reads %q as retained and as not retained: %w", ep.Name, errors.ErrUnsupported)
 	}
 	return func(s driver.Sink) (stop func() error, err error) {
-		r := &reader{s}
+		r := &reader{mailbox: mailbox{d: d}, sink: s}
 		d.mu.Lock()
 		defer d.mu.Unlock()
 		switch {
@@ -485,18 +491,13 @@ func (d *mqtt) DeclareSubscriber(ep driver.Endpoint, _ driver.Reading) (driver.R
 		case d.down != nil:
 			r.Fail(d.down)
 		} // otherwise the broker has yet to answer
-		for _, msg := range t.last {
-			r.Deliver(msg)
-		}
+		t.catchUp(r)
 		t.readers[r] = struct{}{}
 		t.wanted = true
-		d.wake()
+		d.change(t.subscription)
 		return func() error {
-			d.mu.Lock()
-			defer d.mu.Unlock()
-			delete(t.readers, r)
-			t.wanted = len(t.readers) > 0
-			d.wake()
+			t.leave(r)
+			r.stop()
 			return nil
 		}, nil
 	}, nil
@@ -504,9 +505,9 @@ func (d *mqtt) DeclareSubscriber(ep driver.Endpoint, _ driver.Reading) (driver.R
 
 // inbox is a listener for the answers to what the program calls.
 type inbox struct {
-	name  string      // of this run, so that no answer to an earlier one arrives
-	open  atomic.Bool // or an answer would not arrive
-	calls sync.Map    // a chan *paho.Publish for each, by its correlation data
+	name  string   // of this run, so that no answer to an earlier one arrives
+	open  bool     // or an answer would not arrive
+	calls sync.Map // a chan *paho.Publish for each, by its correlation data
 }
 
 func (i *inbox) receive(m *paho.Publish) {
@@ -515,8 +516,8 @@ func (i *inbox) receive(m *paho.Publish) {
 	}
 }
 
-func (i *inbox) Fail(error) { i.open.Store(false) }
-func (i *inbox) Recover()   { i.open.Store(true) }
+func (i *inbox) Fail(error) { i.open = false }
+func (i *inbox) Recover()   { i.open = true }
 
 // An answer that is an error says so in a user property, and has the text for its payload.
 const outcome, refused = "outcome", "refused"
@@ -529,15 +530,12 @@ func (d *mqtt) DeclareCaller(ep driver.Endpoint) (driver.Call, error) {
 	}
 	if d.inbox == nil {
 		d.inbox = &inbox{name: answers + rand.Text()}
-		d.subscribe(d.inbox, true, paho.SubscribeOptions{Topic: d.inbox.name})
+		d.subscribe(d.inbox, true, packets.SubOptions{Topic: d.inbox.name})
 	}
 	return func(ctx context.Context, req any) (driver.Message, error) {
 		data, err := d.codec.Marshal(req)
 		if err != nil {
 			return nil, driver.NotSent(fmt.Errorf("encode the request: %w", err))
-		}
-		if !d.inbox.open.Load() {
-			return nil, driver.NotSent(errors.New("no answer could arrive"))
 		}
 		id, answer := rand.Text(), make(chan *paho.Publish, 1)
 		d.inbox.calls.Store(id, answer)
@@ -561,16 +559,19 @@ func (d *mqtt) DeclareCaller(ep driver.Endpoint) (driver.Call, error) {
 
 // service is a listener for the requests to a procedure.
 type service struct {
-	driver.Handler
-	d *mqtt
+	mailbox
+	handler driver.Handler
 }
 
-func (s service) receive(m *paho.Publish) {
+func (s *service) receive(m *paho.Publish) {
 	if m.Properties.ResponseTopic == "" {
 		return // which is how MQTT tells a request from any other message
 	}
-	s.d.working.Go(func() { s.Handle(context.Background(), s.d.message(m), s.d.answer(m)) })
+	s.d.working.Go(func() { s.handler.Handle(context.Background(), s.d.message(m), s.d.answer(m)) })
 }
+
+func (s *service) Fail(err error) { s.instead(func() { s.handler.Fail(err) }) }
+func (s *service) Recover()       { s.put(news{tell: s.handler.Recover, stays: true}) }
 
 // DeclareServer implements [driver.Server].
 func (d *mqtt) DeclareServer(ep driver.Endpoint, h driver.Handler) error {
@@ -578,8 +579,7 @@ func (d *mqtt) DeclareServer(ep driver.Endpoint, h driver.Handler) error {
 	if err != nil {
 		return err
 	}
-	// Shared, so that each request is for one of the programs that serve it.
-	d.subscribe(service{h, d}, true, paho.SubscribeOptions{Topic: "$share/servers/" + requests + name})
+	d.subscribe(&service{mailbox{d: d}, h}, true, packets.SubOptions{Topic: shared + name})
 	return nil
 }
 
