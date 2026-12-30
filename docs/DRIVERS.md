@@ -211,7 +211,10 @@ for sub := range d.subs {
 That is safe because `Deliver` returns quickly: it decodes, and never waits for
 the program. But quickly can be a millisecond, and more messages than one may be waiting. If
 other topics, requests or answers come in by the same goroutine, let a queue for each
-subscription take that, and a goroutine for whoever has something in theirs.
+subscription take that, and a goroutine for whoever has something in theirs. Give the queue a
+limit, because a sink that takes longer than its messages take to come never catches up. It
+loses some then, which is no mistake of the driver, unless the last message of a retained topic is
+among them.
 
 Decoding can run code of the program, though. It is
 [not supposed to](../README.md#whose-a-message-is) send or call anything there, but one
@@ -221,6 +224,8 @@ a driver where it has to, it gives up when its `ctx` ends, like whoever waits fo
 `driver.Match` compares names, and since every datagram comes past here, patterns cost
 nothing. A driver that has to look for matching topics does so on its own, for as long as
 somebody is subscribed. One that cannot refuses a name for which `driver.IsPattern` holds.
+
+Whether a program that sends on a topic and reads it as well hears itself is up to the transport.
 
 ## Answer requests
 
@@ -247,15 +252,17 @@ s.conn.calls.Go(func() {
 
 Here `reply` hands the answer to whoever waits for it, or returns why not: that there is
 no connection, or that `ctx` has ended. It asks right before it does, as a `Send` does,
-because encoding a response takes its time as well. This `ctx` ends when the node has been
-closing for a second, and it is the only limit there is to how long an answer keeps it.
+because encoding a response takes its time as well. This `ctx` ends once the node closes and
+the handler has returned a second ago, and it is the only limit there is to how long an
+answer keeps it.
 
 `Handle` returns once the request has been answered, which can take the program a
 while. So it gets a goroutine of its own, and `Close` waits for all of those.
 
 The answer is sent from inside, rather than returned, because sending it is part
 of the work. The package closes a driver only when the last one is out, and tells
-the program of one that did not get out, which nobody else would.
+the program of one that did not get out, which nobody else would. A request that comes in
+once the node closes is refused, and that can take place while the driver does.
 
 Where the transport has no way to tell the caller of an error, send nothing: the
 caller gives up by itself. Do not send it an empty response, which looks like an
@@ -273,19 +280,57 @@ request that does not say where its answer goes: whoever sent it asks for none.
 [`mqttdriver`](../examples/brokers/mqttdriver/mqtt.go) and
 [`natsdriver`](../examples/brokers/natsdriver/nats.go) do so.
 
-Whoever called waits for the answer, and returns it as it came:
+If several programs serve a procedure, and the transport hands each request to one of them, it
+goes on choosing one that is about to close until it hears of that. The package refuses what
+comes to it meanwhile, although another one could take it. So have `Close` withdraw the
+procedures before anything else, and answer what has come by then.
+
+## Call
+
+A `Call` looks at `ctx` once more right before the request leaves, as a `Send` does. Only it asks
+`driver.Leaving` for that:
+
+```go
+func (n *Network) passes(ctx context.Context) error {
+	if err := driver.Leaving(ctx); err != nil {
+		return driver.NotSent(err)
+	}
+	if n.cuts > 0 {
+		return errCut
+	}
+	return nil
+}
+```
+
+Some requests cannot be taken back once they have left, such as one that switches a machine off.
+Whoever makes one with `Client.CallThrough` can give it up until then. After that they want to
+know what became of it, even if they have gone meanwhile. When that is only the driver knows. So
+once `Leaving` has returned nil, whoever asked does not end `ctx` any more. The timeout of the
+client still does, and so does the node as it closes. For every other request `Leaving` is no more
+than `ctx.Err()`.
+
+If the transport can tell that nobody serves the procedure, say so at once, with
+`driver.NotSent(driver.ErrUnserved)`. Say it of nothing else that keeps a request from leaving: a
+program may take it that the other side has no such procedure, and go on without.
+
+Then wait for the answer, and return it as it came:
 
 ```go
 select {
-case <-ctx.Done():
-	return nil, ctx.Err()
 case a := <-answer:
-	if a.err != nil {
-		return nil, a.err
-	}
-	return driver.Encoded{Topic: ep.Name, Data: a.data, Codec: n.codec}, nil
+	return n.answered(ep, a)
+case <-ctx.Done():
+}
+select {
+case a := <-answer: // which came first, or at the same time
+	return n.answered(ep, a)
+default:
+	return nil, ctx.Err()
 }
 ```
+
+A `select` that finds both takes either. That is what the second one is for: an answer that is
+there says more than that the time was up.
 
 A driver decodes nothing that arrives, be it a message, a request or an answer. The
 package does, and so knows an answer it cannot read from a request that nobody got.
@@ -294,6 +339,14 @@ package does, and so knows an answer it cannot read from a request that nobody g
 
 ```go
 func (d *udp) Open(context.Context) error {
+	// The socket has kept what was sent before the program was there to take it.
+	_ = d.conn.SetReadDeadline(time.Now().Add(10 * time.Millisecond))
+	for buf := make([]byte, largest); ; {
+		if _, _, err := d.conn.ReadFrom(buf); err != nil {
+			break
+		}
+	}
+	_ = d.conn.SetReadDeadline(time.Time{})
 	d.reading.Go(d.read)
 	return nil
 }
@@ -305,8 +358,9 @@ func (d *udp) Close() error {
 }
 ```
 
-`Open` has nothing to wait for here, so it does not look at its context. The package
-does, before and after.
+`Open` waits for nobody here and is done in a hundredth of a second, so it does not look at its
+context. The package does, before and after. What it throws away was sent when nobody was there,
+and a message of a topic that is not retained is only for whoever is.
 
 `Close` waits for what `Open` started, and works without it. By then the package
 has stopped every subscription and waited for every call and every answer, so
@@ -314,19 +368,43 @@ there is nothing else to take care of.
 
 A client library that sends in the background has: what it has taken may not have
 left when `Close` is called. Most of them have a flush or a drain for that. On a network that
-stands still that never ends, so give it some seconds and no more.
+stands still that never ends, so give it some seconds and no more. If it has not ended by then, or
+the connection does instead, have `Close` return an error that says so, unless nothing was sent.
+`Send` has returned nil long ago, and nobody else can.
 
 ## Lose the connection
 
 A transport with connections has more to do. `Open` fails only for what waiting does
 not mend. A peer that is not there yet is no such thing, and neither is one that goes
 away later: the driver goes on connecting by itself, and the subscriptions that were
-made stay made. What is sent while there is no connection fails with `ErrNotSent`.
+made stay made. What is sent while there is no connection fails with `ErrNotSent`. At once is
+best, since the program knows what to do then. A client library that can only wait may do so until
+`ctx` ends.
 
 The last message of a retained topic is the exception. Often it is the only one,
 sent as the program starts. So `Send` takes it, and the driver keeps it and begins
 every connection with it, since the broker may have been started again and know
-nothing any more.
+nothing any more. If the driver closes before there has been one, no broker has got it, and
+that is an error of `Close` as well.
+
+Others may have a broker delete that message. If the transport says so, deliver
+`driver.Deleted` to whoever receives the topic as a retained one, where in the order of the
+messages it belongs, and no longer give the message to those who come later. MQTT has a
+retained message of no bytes for that:
+
+```go
+gone := t.last != nil && m.Retain && len(m.Payload) == 0
+if gone { // since that is how MQTT says that the last one is to be forgotten
+	msg = driver.Deleted{Topic: m.Topic}
+}
+```
+
+An ordinary message can be of no bytes as well. So look up how the transport tells the two apart,
+and whether it has to be asked to.
+
+Whoever has sent the message is not told, and its driver begins the next connection with it all the
+same. Then everybody has it again, as with the one for MQTT here. If the transport can tell that
+driver as well, have it forget the message.
 
 If a client library connects again by itself, look up what it does with what it was writing
 when the network broke. One that drops it and goes on may drop a subscription, and nobody hears
@@ -376,14 +454,15 @@ func (n *Network) connect(s *subscription) {
 the driver, and what the transport can do:
 
 ```go
-drivertest.Suite[reading, struct{}, struct{}]{
+drivertest.Suite[sample, struct{}, struct{}]{
 	Pair: func(t testing.TB) (a, b driver.Driver) {
 		x, y = newSocket(listen(t)), newSocket(listen(t))
 		return udp.New(x, y.LocalAddr()), udp.New(y, x.LocalAddr())
 	},
-	Topic:   driver.Endpoint(temperature),
-	Pattern: driver.Endpoint{Name: "{where}/temperature"},
-	Message: func(i int) *reading { return &reading{Celsius: float64(i)} },
+	Topic:    driver.Endpoint(temperature),
+	Pattern:  driver.Endpoint{Name: "{where}/temperature"},
+	Message:  func(i int) *sample { return &sample{Celsius: float64(i)} },
+	Encoding: codec.Encoding,
 	Interrupt: func(testing.TB, driver.Driver, driver.Driver) (mend func()) {
 		drainX, drainY := x.fill(), y.fill()
 		return func() { drainX(); drainY() }
@@ -396,6 +475,19 @@ drivertest.Suite[reading, struct{}, struct{}]{
 What is left empty is checked to be refused, or skipped where there is nothing to
 refuse.
 
+`Encoding` has something happen just as a message is encoded, such as that the program gives it up,
+or that it cannot be. `drivertest.Codec` does that for a driver that is given its codec. This one
+has only JSON, so here it is the message that says when it is encoded:
+
+```go
+// sample is a reading for the suite, which is told by codec when one is encoded.
+type sample reading
+
+var codec = drivertest.Codec{Codec: driver.JSON}
+
+func (s sample) MarshalJSON() ([]byte, error) { return codec.Marshal(reading(s)) }
+```
+
 `Interrupt` breaks the connection, such as by restarting the broker, and checks what no
 ordinary test gets to: that programs start and end without a connection, that a
 subscription and the last message of a retained topic outlive it, that nothing is
@@ -403,6 +495,15 @@ handled twice, or late, and that a program which is told of the loss is told of 
 of it, even if it was not subscribed just then. UDP has no connection. What it has is a
 buffer that can be full, and a write that waits for room. So the sockets of the test have
 one too, which `Interrupt` fills.
+
+`Delete` has the last message of the retained topic deleted, by whatever means others have for
+that, such as a command of the broker. Without it the suite does not check what becomes of that,
+so leave it out only if there is none.
+
+Each of the two programs sends, reads, calls and serves. On some transports it is settled beforehand
+who does what, such as in a file that all of them read. Have b serve `Procedure` there, and a the
+one with a 2 after its name. If the driver refuses the other way round with
+`errors.ErrUnsupported`, the suite leaves that out.
 
 These mistakes are easy to make, and it finds them:
 
@@ -420,6 +521,13 @@ These mistakes are easy to make, and it finds them:
   given up by then is not to be sent, nor kept.
 - Leaving out the context of an answer. Hardly any ever ends, but that of a program that
   closes does.
+- Asking `driver.Leaving` too soon, such as before the request waits for its turn, or not at all.
+  In the one case a request leaves that has been given up. In the other nobody hears what became of
+  one that could not be taken back.
+- Reporting what cannot be encoded as anything but `ErrNotSent`, or answering with nothing if it
+  is a response.
+- Making one name of two, such as by writing a `/` as something that a name can have in it as well.
+  What is sent on one topic then arrives on the other.
 - Holding a lock while a message is delivered that `Send` or `Call` waits for, whatever
   the context says. If the program's own decoder looks something up, everything stands
   still for good.
@@ -439,11 +547,17 @@ These mistakes are easy to make, and it finds them:
   Every message on that topic is then a request.
 - Disconnecting while the last message, or the last answer, is still on its way
   through the client library.
+- Returning nil from `Close` with the last message of a retained topic that has yet to leave.
+  Whoever has sent it takes it for sent.
+- Taking it for a message, and one that cannot be decoded, when a broker says that the last one of
+  a topic was deleted. Or leaving it out: what was true then goes on being so for whoever has read
+  it, and for nobody else.
 - Comparing names with a pattern that the broker has compared already. A program that
   reads a topic by its name as well is sent each message twice, once for each, and then
   hands both on to both.
 - Calling the handler on the goroutine that receives, so that one slow request
-  stops every message.
+  stops every message. Or having so many goroutines for them and no more, so that as many slow
+  ones stop every other.
 - Returning from `stop` while a message is still being delivered.
 - Keeping a retained message for the first subscriber only. Who comes back is as
   late as who came late, and so is who joins another: a broker that is asked for
@@ -466,6 +580,10 @@ test of its own for that:
 - Numbering the requests from 1 again in every run. The answer to one of the last
   run then passes for that to another of this one, unless each run has answers
   sent to a name of its own.
+- Handing on a request long after it was sent. What has left by the time that the network stands
+  still, or the program that serves it, arrives once that goes on, and whoever asked has given up
+  long ago. The drivers here do that as well. If the clocks of the two programs can be relied on,
+  send along when `ctx` ends, and drop what comes later.
 - Keeping the last message of a retained topic for those who join others, and never letting
   go of it. Once the last of them has left it is old, and takes up room.
 - Leaving it to a client library to subscribe again. It takes a network that breaks just as it
@@ -498,6 +616,13 @@ test of its own for that:
 - Giving up a connection since the program itself has stood still, as on a virtual machine that was
   paused. The broker has said nothing for all that time, but nobody has asked it. That takes a program
   that is stopped for longer than the driver waits for an answer, and then goes on.
+- Taking it that whatever is written leaves, since something comes in. A network can carry one way
+  only, and then each `Send` waits until its context ends, for good. So count for what is being
+  written by itself. That takes a connection that takes nothing any more, and still brings something.
+- Saying that something has been deleted only to those who keep up. Whoever falls behind so far that
+  something is dropped still has to hear that, if they have been told of the message.
+- Having what a handler of the program is to hear wait without a limit, such as that the server
+  refuses a message. If it takes its time with one, there can be thousands until it is done.
 - Counting on a deadline of a connection that the program makes. One by way of SSH knows none,
   and says so in an error that is easy to miss. Nor does a `Read` on it end once it is closed, for
   as long as the network stands still.
@@ -520,7 +645,7 @@ test of its own for that:
 
 | | A topic | `Retained` | A procedure |
 |---|---|---|---|
-| MQTT 5 | a topic | a retained message, sent again on every connection. One of no bytes means that the topic is to be forgotten | a request with a response topic and correlation data, at QoS 0, from a shared subscription |
+| MQTT 5 | a topic | a retained message, sent again on every connection. One of no bytes deletes it, and whoever has asked for Retain As Published can tell that from any other | a request with a response topic and correlation data, at QoS 0, from a shared subscription |
 | NATS | a subject | the last message of each subject in a JetStream stream. Without JetStream, refuse it | request and reply, in a queue group |
 | ROS 2 | a topic, with a QoS that whoever makes the driver chooses per name | `TRANSIENT_LOCAL`, depth 1 | a service |
 | WebSocket | a name in each frame | the server keeps it | an id in each frame, to pair them |

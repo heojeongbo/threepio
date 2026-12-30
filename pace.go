@@ -88,6 +88,14 @@ func (p *pacer[T]) advance(name string, one *pace[T]) {
 	delete(p.paces, name)
 }
 
+// drop has the message of a topic that waits not be handed out any more. The next one still comes no
+// sooner than it would have.
+func (p *pacer[T]) drop(name string) {
+	if one := p.paces[name]; one != nil {
+		one.waiting = nil
+	}
+}
+
 // forget drops whatever waits, and all that is known of the topics.
 func (p *pacer[T]) forget() {
 	for _, one := range p.paces {

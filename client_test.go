@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -26,6 +27,23 @@ type decodes struct {
 func (d decodes) Decode(v any) error {
 	d.before(v)
 	return d.Message.Decode(v)
+}
+
+// patient is a context that does not end, and counts who begins to wait for that, and who gives up.
+type patient struct {
+	context.Context
+	done          chan struct{}
+	waited, gives atomic.Int32
+}
+
+func (p *patient) Done() <-chan struct{} { return p.done }
+
+func (p *patient) AfterFunc(func()) (stop func() bool) {
+	p.waited.Add(1)
+	return func() bool {
+		p.gives.Add(1)
+		return true
+	}
 }
 
 // outcomes returns what err says of a request, which has to be one thing at most.
@@ -145,6 +163,7 @@ func TestClient_Call(t *testing.T) {
 		open(t, n)
 		_, err := c.Call(t.Context(), &valveRequest{30})
 		x.ErrorIs(err, threepio.ErrNotSent)
+		x.ErrorIs(err, threepio.ErrUnserved)
 		x.NotErrorIs(err, threepio.ErrNoAnswer)
 	})
 	t.Run("a refusal is an answer", func(t *testing.T) {
@@ -303,5 +322,127 @@ func TestClient_Call(t *testing.T) {
 			x.NotErrorIs(err, threepio.ErrNotSent)
 			x.NotErrorIs(err, threepio.ErrNoAnswer)
 		})
+	})
+}
+
+func TestClient_CallThrough(t *testing.T) {
+	// begun answers a request a minute after it has come.
+	begun := func(_ context.Context, req *valveRequest) (*valveResponse, error) {
+		time.Sleep(time.Minute)
+		return (*valveResponse)(req), nil
+	}
+	// takenBack returns the driver of a program that gives up a request while it is on its way out.
+	takenBack := func(asker context.CancelFunc) faulty.Driver {
+		return faulty.Driver{OnCall: func(next driver.Call) driver.Call {
+			return func(ctx context.Context, req any) (driver.Message, error) {
+				asker()
+				return next(ctx, req)
+			}
+		}}
+	}
+
+	t.Run("whoever asked may go once it has left, and still hears what became of it", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			x := require.New(t)
+			a, b := newPair(t)
+			c := threepio.NewClient(a, setValve, time.Hour)
+			threepio.Handle(b, setValve, begun)
+			open(t, a, b)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+
+			began := time.Now()
+			res, err := c.CallThrough(ctx, &valveRequest{30})
+			x.NoError(err)
+			x.Equal(&valveResponse{30}, res)
+			x.Equal(time.Minute, time.Since(began))
+		})
+	})
+	t.Run("but they can give it up until then", func(t *testing.T) {
+		x := require.New(t)
+		net := memory.NewNetwork(driver.JSON)
+		ctx, cancel := context.WithCancel(t.Context())
+		a, b := newNode(t, takenBack(cancel).On(net.Driver())), newNode(t, net.Driver())
+		c := threepio.NewClient(a, setValve, time.Hour)
+		handled := false
+		threepio.Handle(b, setValve, func(ctx context.Context, req *valveRequest) (*valveResponse, error) {
+			handled = true
+			return set(ctx, req)
+		})
+		open(t, a, b)
+
+		_, err := c.CallThrough(ctx, &valveRequest{30})
+		x.ErrorIs(err, threepio.ErrNotSent)
+		x.ErrorIs(err, context.Canceled)
+		x.NoError(b.Close()) // which waits for a handler
+		x.False(handled)
+	})
+	t.Run("its timeout ends it all the same", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			x := require.New(t)
+			a, b := newPair(t)
+			c := threepio.NewClient(a, setValve, 3*time.Second)
+			threepio.Handle(b, setValve, begun)
+			open(t, a, b)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+
+			began := time.Now()
+			_, err := c.CallThrough(ctx, &valveRequest{30})
+			x.Equal(3*time.Second, time.Since(began))
+			x.ErrorIs(err, threepio.ErrNoAnswer)
+			x.ErrorIs(err, context.DeadlineExceeded)
+		})
+	})
+	t.Run("so does the node as it closes", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			x := require.New(t)
+			a, b := newPair(t)
+			c := threepio.NewClient(a, setValve, time.Hour)
+			threepio.Handle(b, setValve, begun)
+			open(t, a, b)
+			ended := make(chan error, 1)
+			go func() {
+				_, err := c.CallThrough(t.Context(), &valveRequest{30})
+				ended <- err
+			}()
+			synctest.Wait()
+
+			x.NoError(a.Close())
+			err := <-ended
+			x.ErrorIs(err, threepio.ErrNoAnswer)
+			x.ErrorIs(err, threepio.ErrClosed)
+		})
+	})
+	t.Run("nothing of it stays with whoever asked, who may ask for more for years", func(t *testing.T) {
+		x := require.New(t)
+		a, b := newPair(t)
+		c := threepio.NewClient(a, setValve, time.Hour)
+		threepio.Handle(b, setValve, set)
+		open(t, a, b)
+		for _, call := range []func(context.Context, *valveRequest) (*valveResponse, error){c.Call, c.CallThrough} {
+			ctx := &patient{Context: t.Context(), done: make(chan struct{})}
+			_, err := call(ctx, &valveRequest{30})
+			x.NoError(err)
+			x.Positive(ctx.waited.Load())
+			x.GreaterOrEqual(ctx.gives.Load(), ctx.waited.Load())
+		}
+		x.NoError(a.Close())
+		ctx := &patient{Context: t.Context(), done: make(chan struct{})}
+		_, err := c.CallThrough(ctx, &valveRequest{30})
+		x.ErrorIs(err, threepio.ErrClosed, "so it has not even left")
+		x.GreaterOrEqual(ctx.gives.Load(), ctx.waited.Load())
+	})
+	t.Run("whoever has gone before asks for nothing", func(t *testing.T) {
+		x := require.New(t)
+		a, b := newPair(t)
+		c := threepio.NewClient(a, setValve, time.Hour)
+		threepio.Handle(b, setValve, set)
+		open(t, a, b)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		_, err := c.CallThrough(ctx, &valveRequest{30})
+		x.ErrorIs(err, threepio.ErrNotSent)
+		x.ErrorIs(err, context.Canceled)
 	})
 }

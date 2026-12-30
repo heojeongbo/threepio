@@ -69,6 +69,31 @@ func (s *serves) Handle(ctx context.Context, _ driver.Message, answer driver.Ans
 func (s *serves) Fail(error) { s.told = append(s.told, "fails") }
 func (s *serves) Recover()   { s.told = append(s.told, "works") }
 
+// both is a context that ends once the answer to a request has come. It has whoever begins to wait for one of
+// the two find both.
+type both struct {
+	context.Context
+	came <-chan struct{}
+	left bool // it was asked the last time before the request leaves
+}
+
+func (b *both) Err() error {
+	b.left = true
+	select {
+	case <-b.came:
+		return context.Canceled
+	default:
+		return nil
+	}
+}
+
+func (b *both) Done() <-chan struct{} {
+	if b.left {
+		<-b.came
+	}
+	return b.came
+}
+
 // refused is a message that cannot be encoded, because of what became of another request.
 type refused struct{}
 
@@ -175,7 +200,7 @@ func TestNetwork_Declare(t *testing.T) {
 		x.Equal(&response{Percent: 2}, res)
 		_, err = heater.Call(t.Context(), &request{Percent: 1})
 		x.ErrorIs(err, threepio.ErrNotSent)
-		x.ErrorContains(err, "nobody serves it")
+		x.ErrorIs(err, threepio.ErrUnserved)
 	})
 }
 
@@ -317,6 +342,30 @@ func TestNetwork_Send(t *testing.T) {
 
 // A program's own decoder runs then. It is no place to use the network, but nothing
 // stands still for good because one does, or because it takes its time.
+func TestNetwork_Call(t *testing.T) {
+	t.Run("an answer that came first counts, even if whoever asked has gone just then", func(t *testing.T) {
+		x := require.New(t)
+		net := memory.NewNetwork(driver.JSON)
+		a, b := net.Driver(), net.Driver()
+		var came chan struct{}
+		x.NoError(driver.DeclareServer(b, driver.Endpoint(SetValve), &serves{handle: func(ctx context.Context, answer driver.Answer) {
+			assert.NoError(t, answer(ctx, &response{Percent: 30}, nil))
+			close(came)
+		}}))
+		call, err := driver.DeclareCaller(a, driver.Endpoint(SetValve))
+		x.NoError(err)
+		x.NoError(a.Open(t.Context()))
+		x.NoError(b.Open(t.Context()))
+		for range 100 { // since either of the two may be looked at first
+			came = make(chan struct{})
+			_, err := call(&both{Context: t.Context(), came: came}, &request{Percent: 30})
+			x.NoError(err)
+		}
+		x.NoError(a.Close())
+		x.NoError(b.Close())
+	})
+}
+
 func TestNetwork_WhileAMessageIsDelivered(t *testing.T) {
 	t.Run("a call is answered, even to its decoder", func(t *testing.T) {
 		x := require.New(t)
@@ -394,7 +443,7 @@ func TestNetwork_Open(t *testing.T) {
 
 		_, err := c.Call(t.Context(), &request{Percent: 1})
 		x.ErrorIs(err, threepio.ErrNotSent)
-		x.ErrorContains(err, "nobody serves it")
+		x.ErrorIs(err, threepio.ErrUnserved)
 
 		x.NoError(b.Open(t.Context()))
 		res, err := c.Call(t.Context(), &request{Percent: 1})
@@ -487,6 +536,52 @@ func TestNetwork_AllAtOnce(t *testing.T) {
 	living.Wait()
 }
 
+func TestNetwork_Delete(t *testing.T) {
+	x := require.New(t)
+	net := memory.NewNetwork(driver.JSON)
+	a, b := threepio.New(net.Driver()), threepio.New(net.Driver())
+	defer a.Close()
+	defer b.Close()
+	failing := 0
+	b.Hooks.Failing = func(threepio.Endpoint, error) { failing++ }
+	p := threepio.NewPublisher(a, DoorState)
+	s := threepio.NewState(b, DoorState, threepio.NeverStale)
+	other := threepio.NewState(b, threepio.Topic[door]{Name: "cellar/door", Retained: true}, threepio.NeverStale)
+	moving := threepio.NewStream(b, threepio.Topic[door]{Name: "{where}/door"}) // whatever is kept
+	x.NoError(a.Open(t.Context()))
+	x.NoError(b.Open(t.Context()))
+	sub, err := moving.Subscribe(2)
+	x.NoError(err)
+	x.NoError(p.Send(t.Context(), &door{Open: true}))
+	cellar := threepio.New(net.Driver())
+	defer cellar.Close()
+	in := threepio.NewPublisher(cellar, threepio.Topic[door]{Name: "cellar/door", Retained: true})
+	x.NoError(cellar.Open(t.Context()))
+	x.NoError(in.Send(t.Context(), &door{Open: true}))
+
+	net.Delete(DoorState.Name)
+	net.Delete("attic/door") // there is none
+	_, ok := s.Get()
+	x.False(ok)
+	_, ok = other.Get()
+	x.True(ok, "it is another topic")
+	x.Len(sub.C, 2, "whoever does not read it as a retained one hears nothing of that")
+	x.Zero(failing)
+
+	late := threepio.New(net.Driver())
+	defer late.Close()
+	comes := threepio.NewState(late, DoorState, threepio.NeverStale)
+	x.NoError(late.Open(t.Context()))
+	_, ok = comes.Get()
+	x.False(ok)
+	x.NoError(p.Send(t.Context(), &door{Open: false}))
+	for _, s := range []*threepio.State[door]{s, comes} {
+		v, ok := s.Get()
+		x.True(ok)
+		x.Equal(&door{Open: false}, v)
+	}
+}
+
 func TestNetwork_Interrupt(t *testing.T) {
 	// hear returns what n has said since the last time it was asked, of what goes wrong
 	// and what works again.
@@ -563,6 +658,33 @@ func TestNetwork_Interrupt(t *testing.T) {
 		mend()
 		v, _ = s.Get()
 		x.Equal(&door{Open: true}, v)
+	})
+	t.Run("nobody hears afterwards what was deleted meanwhile", func(t *testing.T) {
+		x := require.New(t)
+		net := memory.NewNetwork(driver.JSON)
+		a, b := threepio.New(net.Driver()), threepio.New(net.Driver())
+		defer a.Close()
+		defer b.Close()
+		p := threepio.NewPublisher(a, DoorState)
+		s := threepio.NewStream(b, DoorState)
+		x.NoError(a.Open(t.Context()))
+		x.NoError(b.Open(t.Context()))
+		x.NoError(p.Send(t.Context(), &door{Open: true}))
+		early, err := s.Subscribe(1)
+		x.NoError(err)
+		x.Len(early.C, 1)
+
+		mend := net.Interrupt()
+		net.Delete(DoorState.Name)
+		mend()
+		late, err := s.Subscribe(1)
+		x.NoError(err)
+		x.Len(late.C, 1, "this program goes on with what it has")
+		x.NoError(early.Close())
+		x.NoError(late.Close())
+		late, err = s.Subscribe(1)
+		x.NoError(err)
+		x.Empty(late.C, "the network has it no more")
 	})
 	t.Run("an answer gets out only if there is a connection when it is given", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {

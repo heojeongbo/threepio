@@ -28,8 +28,10 @@ func Optional() Option {
 // Every says that the newest message each d is enough, for a topic published
 // more often than the program looks at it. Whoever subscribes gets no more than
 // that over time, whatever the transport delivers: a message is left out if a
-// newer one replaces it before its turn, and the last one always arrives. Topics
-// that a pattern stands for do not hold up each other.
+// newer one replaces it before its turn. Two may still come within half of d, since what is
+// sent just as often as it is wanted comes a little sooner or later. The last one always
+// arrives, unless the subscription ends before that, or the node. Topics that a pattern
+// stands for do not hold up each other.
 //
 // It also lets a driver do less, such as look only that often, so that what
 // [State.Get] returns may be d behind too. It applies to a [State] and a [Stream].

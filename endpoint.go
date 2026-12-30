@@ -36,12 +36,14 @@ type endpoint struct {
 	// cause is why the endpoint cannot be used, nil while it can.
 	cause atomic.Pointer[error]
 
-	// lost is the transport's trouble: nothing arrives, or answers do not leave.
-	// wrong is the program's: it can make nothing of what arrives. They end without
-	// each other, since a request handled well does not bring a connection back.
-	lost, wrong trouble
+	// lost is the transport's trouble: nothing arrives. wrong is the program's: it can make
+	// nothing of what arrives. mute is that of a handler whose answer has not got out, which
+	// can be the fault of either: it ends with the next response that does, and once the
+	// transport works again. Otherwise they end without each other, since a request handled
+	// well does not bring a connection back.
+	lost, wrong, mute trouble
 
-	// telling is held while either changes and the hook for that is told, so that
+	// telling is held while one of them changes and the hook for that is told, so that
 	// what the hooks hear of one endpoint is in the order in which it happened.
 	telling sync.Mutex
 }
@@ -122,8 +124,9 @@ func (e *endpoint) refuse(err error) {
 	e.n.refused = append(e.n.refused, e)
 }
 
-// Err returns why the endpoint cannot be used, or nil if it can. It says
-// nothing about whether anybody is at the other end.
+// Err returns why the endpoint cannot be used, or nil if nothing is known that is wrong
+// with it. It says nothing of the node, which may not be open, nor of whether anybody is
+// at the other end.
 func (e *endpoint) Err() error {
 	if cause := e.cause.Load(); cause != nil {
 		return e.wrap(*cause)
@@ -141,22 +144,26 @@ func (e *endpoint) unavailable() {
 	}
 }
 
-func (e *endpoint) failing() bool { return e.lost.Load() != nil || e.wrong.Load() != nil }
+func (e *endpoint) failing() bool {
+	return e.lost.Load() != nil || e.wrong.Load() != nil || e.mute.Load() != nil
+}
 
 // fails records err as the trouble t of e, and tells the hook unless e was
-// failing already. A node that closes ends whatever is still in progress, which has
-// not failed.
-func (e *endpoint) fails(t *trouble, err error) {
+// failing already. It returns what is said of t now, for works to end that. A node that
+// closes ends whatever is still in progress, which has not failed: then nothing is said, and
+// it returns nil.
+func (e *endpoint) fails(t *trouble, err error) (said *error) {
 	e.telling.Lock()
 	defer e.telling.Unlock()
 	if e.n.ctx.Err() != nil {
-		return
+		return nil
 	}
 	known := e.failing()
 	t.Store(&err)
 	if h := e.n.Hooks.Failing; h != nil && !known {
 		h(e.ep, e.wrap(err))
 	}
+	return &err
 }
 
 // works ends the trouble t of e, if said still is the last that was said of it,

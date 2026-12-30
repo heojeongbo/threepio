@@ -9,6 +9,8 @@ import (
 	"math"
 	"math/rand/v2"
 	"net"
+	"net/url"
+	"os"
 	"slices"
 	"strings"
 	"sync"
@@ -25,8 +27,9 @@ import (
 // say it does not try again.
 
 // link is a connection to a server, as nats.go reads and writes it. It is over for good once
-// something could not be written, or nothing has moved on it for too long. It has clocks of its own
-// for that, since not every connection that a program can make knows of deadlines.
+// something could not be written, or nothing has come in on it for too long, or nothing has left. It
+// has clocks of its own for that, since not every connection that a program can make knows of
+// deadlines.
 type link struct {
 	net.Conn
 	nc *nats.Conn
@@ -37,28 +40,36 @@ type link struct {
 	stuck    *time.Timer   // ends it unless the network takes what is being written
 	taking   time.Duration // how long that may take
 	up       atomic.Bool   // the two are connected, and that counts
+	broken   atomic.Bool   // something could not be written, and so nothing is any more
 
 	begun time.Time
 	last  atomic.Int64 // when the server said something last, in nanoseconds since then
 	held  atomic.Int64 // how many of them it has been since that what was written had to wait
+	since atomic.Int64 // when the network was given what it has yet to take, or 0 if there is nothing
+
+	sent atomic.Bool // a message or an answer has left on it
 
 	writing chan struct{} // taken while something is written
 	ending  sync.Once
 	over    chan struct{} // closed once it is
 	err     error         // why, if the driver has found out
+	told    chan struct{} // closed once nats.go has nothing more to tell of it
+	out     error         // that the server takes the program no longer, if nats.go has told so by then
 
 	// The mu of the driver guards the rest.
 
-	// told are those that the server has been told of since it was asked last, and latest those that
+	// come are those that the server has been told of since it was asked last, and latest those that
 	// it has answered for then, until others come. asking says that there is a goroutine that asks it,
 	// and unsure that it has refused somebody, and not who.
-	told, latest []*listener
+	come, latest []*listener
 	asking       bool
 	unsure       bool
 
-	// heard is what has gone wrong since the server was asked, as far as nats.go has passed that
-	// on, and the last thing before.
+	// heard is what nats.go had for its last error when the server was asked, and what has gone wrong since,
+	// as far as it has passed that on. It does not keep all of it as its last error: kept is the last one
+	// that it does, and has passed on.
 	heard   []error
+	kept    error
 	hearing chan struct{} // has room for one, which says that there is something new
 }
 
@@ -66,25 +77,29 @@ type link struct {
 func (c *conn) newLink(raw net.Conn, timeout time.Duration) *link {
 	k := &link{
 		Conn: raw, patience: c.patience, taking: c.taking, begun: time.Now(),
-		writing: make(chan struct{}, 1), over: make(chan struct{}), hearing: make(chan struct{}, 1),
+		writing: make(chan struct{}, 1), over: make(chan struct{}), told: make(chan struct{}),
+		hearing: make(chan struct{}, 1),
 	}
 	k.quiet = time.AfterFunc(math.MaxInt64, k.look)
-	k.stuck = time.AfterFunc(math.MaxInt64, func() { _ = k.end(errors.New("the network takes nothing any more")) })
-	k.quiet.Reset(timeout) // now that look and end find it
+	k.stuck = time.AfterFunc(math.MaxInt64, k.wait)
+	k.quiet.Reset(timeout) // now that the two find it
 	return k
 }
 
-// look ends k if the server has been silent for too long, or looks again when it may have been. That
-// counts only if there was next to no time left already a moment before. Otherwise it is this program
-// that has stood still, such as on a machine that did, and it has yet to read what has come, or to ask.
-// As long as all is well there is always more left, since the server is asked at least twice in that
-// time.
+// moment is how long before its time is up a link is looked at. That it is counts only if there was next
+// to none left by then. Otherwise it is this program that has stood still, such as on a machine that did.
+// It has yet to read what has come, or to ask, or to find that something has left.
+func moment(of time.Duration) time.Duration { return min(of/4, 500*time.Millisecond) }
+
+// look ends k if the server has been silent for too long, or looks again when it may have been. As long
+// as all is well there is always more than a moment left, since the server is asked at least twice in
+// that time.
 func (k *link) look() {
 	if !k.up.Load() {
 		_ = k.end(nats.ErrTimeout)
 		return
 	}
-	switch left, moment := k.left(), min(k.patience/4, 500*time.Millisecond); {
+	switch left, moment := k.left(), moment(k.patience); {
 	case left > moment:
 		k.late.Store(false)
 		k.quiet.Reset(left - moment)
@@ -94,6 +109,19 @@ func (k *link) look() {
 		k.quiet.Reset(left)
 	default:
 		_ = k.end(nats.ErrStaleConnection)
+	}
+}
+
+// wait ends k if the network still has not taken in a moment what is being written now. That something
+// comes in says nothing of that. It may be the next piece by now, which has just begun.
+func (k *link) wait() {
+	since, moment := k.since.Load(), moment(k.taking)
+	select {
+	case <-time.After(moment):
+	case <-k.over:
+	}
+	if since > 0 && k.since.Load() == since && time.Duration(k.now()-since) > k.taking-moment {
+		_ = k.end(errors.New("the network takes nothing any more"))
 	}
 }
 
@@ -122,25 +150,38 @@ func (k *link) Read(data []byte) (int, error) {
 	return n, err
 }
 
-// piece is how many bytes are written at once.
+// piece is how many bytes are written at once, for each of which the network has as long as taking says.
 const piece = 64 << 10
 
 // Write implements [net.Conn]. What takes longer than a millisecond had to wait until the network
 // took it.
+//
+// If it fails, the server may have said why before it ended the connection, such as that this is too large.
+// nats.go reads that once it has returned, unless it is told that a part of this has left. So k is over a
+// moment later.
 func (k *link) Write(data []byte) (written int, err error) {
 	k.writing <- struct{}{}
 	defer func() { <-k.writing }()
+	if k.broken.Load() {
+		return 0, nats.ErrConnectionClosed
+	}
 	for part := range slices.Chunk(data, piece) {
-		begun := k.now()
+		begun := max(k.now(), 1)
+		k.since.Store(begun)
 		if k.up.Load() && k.taking > 0 {
-			k.stuck.Reset(k.taking)
+			k.stuck.Reset(k.taking - moment(k.taking))
 		}
 		n, err := k.Conn.Write(part)
 		k.stuck.Stop()
+		k.since.Store(0)
 		written += n
-		if err != nil {
-			_ = k.end(err)
+		if err != nil && k.isOver() {
 			return written, cmp.Or(k.err, err)
+		}
+		if err != nil {
+			k.broken.Store(true)
+			time.AfterFunc(100*time.Millisecond, func() { _ = k.end(err) })
+			return 0, err
 		}
 		if waited := k.now() - max(begun, k.last.Load()); waited > int64(time.Millisecond) {
 			k.held.Add(waited)
@@ -173,7 +214,7 @@ func (k *link) end(why error) (err error) {
 		k.quiet.Stop()
 		k.stuck.Stop()
 		close(k.over)
-		if why != nil {
+		if why != nil || k.broken.Load() {
 			abandon(k.Conn)
 		}
 		err = k.Conn.Close()
@@ -190,6 +231,12 @@ func abandon(conn net.Conn) {
 	case interface{ NetConn() net.Conn }: // that which it goes by, as when it is encrypted
 		abandon(c.NetConn())
 	}
+}
+
+// why returns why k is over, once nats.go has told of that. By itself nats.go only goes on to say how the
+// connection has ended, even if the server has said before that it does not take the program any more.
+func (k *link) why(nc *nats.Conn) error {
+	return cmp.Or(k.out, k.err, nc.LastError(), nats.ErrDisconnected)
 }
 
 func (k *link) isOver() bool {
@@ -257,6 +304,9 @@ func (c *conn) prepare() error {
 	if len(servers) == 0 {
 		return err
 	}
+	if err := twice(c.options); err != nil {
+		return err
+	}
 	var wrong error
 	for _, s := range servers {
 		_, port, _ := net.SplitHostPort(s) // since nats.go adds one if there is none
@@ -266,6 +316,25 @@ func (c *conn) prepare() error {
 		wrong = errors.Join(wrong, fmt.Errorf("nobody can be reached at %q: there is no such port", s))
 	}
 	return wrong
+}
+
+// twice returns an error if the program says in two ways who it is, whichever server it connects to. nats.go
+// finds that only once it is connected, and then each time.
+func twice(o nats.Options) (err error) {
+	for _, server := range o.Servers {
+		_, rest, _ := strings.Cut(server, "://")
+		u, _ := url.Parse("//" + cmp.Or(rest, server)) // which nats.go has found to be an address
+		_, password := u.User.Password()
+		switch {
+		case u.User == nil && o.UserInfo != nil && o.User+o.Password != "":
+			err = nats.ErrUserInfoAlreadySet
+		case u.User != nil && !password && o.TokenHandler != nil: // since that is a token
+			err = nats.ErrTokenAlreadySet
+		default:
+			return nil // one is enough
+		}
+	}
+	return err
 }
 
 // steady is a [nats.Option] with what the driver relies on.
@@ -279,30 +348,88 @@ func (c *conn) steady(o *nats.Options) error {
 	c.taking, o.FlusherTimeout, o.MaxPingsOut = o.FlusherTimeout, 0, math.MaxInt
 	// What one connection hears of other servers is not known to the next.
 	o.IgnoreDiscoveredServers = true
-	// It calls this last, and always.
-	o.ClosedCB = func(*nats.Conn) { c.working.Done() }
-	o.NoCallbacksAfterClientClose = false
+	c.quiet, o.NoCallbacksAfterClientClose = o.NoCallbacksAfterClientClose, false // or it does not say when it is done
+	if o.AsyncErrorCB == nil {
+		o.AsyncErrorCB = complain
+	}
 	// It calls all of them on one goroutine, and one of the program's may take its time.
-	for _, cb := range []*nats.ConnHandler{&o.ConnectedCB, &o.DisconnectedCB, &o.LameDuckModeHandler} {
+	for kind, cb := range map[string]*nats.ConnHandler{
+		"connected": &o.ConnectedCB, "disconnected": &o.DisconnectedCB, "lame duck": &o.LameDuckModeHandler,
+	} {
 		if of := *cb; of != nil {
-			*cb = func(nc *nats.Conn) { c.report(func() { of(nc) }) }
+			*cb = func(nc *nats.Conn) { c.report(notice{kind: kind, tell: func(int) { of(nc) }}) }
 		}
 	}
 	if of := o.DisconnectedErrCB; of != nil {
-		o.DisconnectedErrCB = func(nc *nats.Conn, err error) { c.report(func() { of(nc, err) }) }
+		o.DisconnectedErrCB = func(nc *nats.Conn, err error) {
+			c.report(notice{kind: "disconnected", tell: func(int) { of(nc, err) }})
+		}
 	}
 	return nil
 }
 
-// report has the program told something by a goroutine of its own, after what there was before. Once it
-// closes it is told only the last of that, or Close would wait until it has caught up.
-func (c *conn) report(f func()) {
+// complain prints what goes wrong, as nats.go does if the program has no handler for that.
+func complain(_ *nats.Conn, sub *nats.Subscription, err error) {
+	if sub != nil {
+		err = fmt.Errorf("%w for subscription on %q", err, sub.Subject)
+	}
+	_, _ = fmt.Fprintln(os.Stderr, err)
+}
+
+// notice is something that a handler of the program is told.
+type notice struct {
+	kind   string // the same for all that one handler is told
+	missed int    // how many of its kind have come since the last one that the handler was told
+	tell   func(missed int)
+}
+
+// most is how many of them wait at most for a program that takes longer to hear of one than it takes
+// until the next, and kinds is how many kinds there are.
+const most, kinds = 1000, 4
+
+// report has the program told something by a goroutine of its own, after what there was before. If there
+// is only room left for one of each other kind, the last of its own makes way for it. So the program
+// hears what became of the connection in the end, whatever else it misses. Once it closes it is told only
+// the last of all, or Close would wait until it has caught up.
+func (c *conn) report(n notice) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.closing {
-		c.program.skip()
+		if c.notices = nil; c.quiet {
+			return
+		}
 	}
-	c.tell([]*listener{&c.program}, func(*listener) { f() })
+	if len(c.notices) > most-kinds {
+		for i, last := range slices.Backward(c.notices) {
+			if last.kind == n.kind {
+				n.missed = last.missed + 1
+				c.notices = slices.Delete(c.notices, i, i+1)
+				break
+			}
+		}
+	}
+	c.notices = append(c.notices, n)
+	if !c.reporting {
+		c.reporting = true
+		c.working.Go(func() {
+			for n, ok := c.reported(); ok; n, ok = c.reported() {
+				n.tell(n.missed)
+			}
+		})
+	}
+}
+
+// reported returns what the program is to be told next, if there is anything.
+func (c *conn) reported() (n notice, ok bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.notices) == 0 {
+		c.reporting = false
+		return n, false
+	}
+	n, c.notices[0] = c.notices[0], n // or it would be kept for as long as others wait
+	c.notices = c.notices[1:]
+	return n, true
 }
 
 // dial returns how o has the program connect to an address. It does what nats.go would, but gives
@@ -348,13 +475,7 @@ const room = 128 << 10
 
 // one connects to a server, which is one of so many.
 func one(ctx context.Context, o *nats.Options, of int, network, server string) (net.Conn, error) {
-	switch d := o.CustomDialer.(type) {
-	case nil:
-	case interface {
-		DialContext(ctx context.Context, network, address string) (net.Conn, error)
-	}:
-		return d.DialContext(ctx, network, server)
-	default:
+	if d := o.CustomDialer; d != nil { // which may have a DialContext as well that is none of the program's
 		return within(ctx, func() (net.Conn, error) { return d.Dial(network, server) })
 	}
 	d := net.Dialer{Timeout: o.Timeout}
@@ -420,7 +541,15 @@ func (c *conn) run(ctx context.Context, tried func()) {
 		since := time.Now()
 		if err == nil {
 			failed = 1
-			err = c.use(ctx, k, tried)
+			read := c.use(ctx, k, tried)
+			k.nc.Close()
+			<-k.told // or some of that could come after what the program is told of the next one
+			if !read {
+				err = k.why(k.nc)
+			}
+			if ctx.Err() != nil && err != nil && k.sent.Load() {
+				c.lost = fmt.Errorf("the server may not have read what was sent last: %w", err)
+			}
 		}
 		if ctx.Err() != nil {
 			return
@@ -441,7 +570,8 @@ func (c *conn) pause(failed int) time.Duration {
 		return delay(failed)
 	}
 	jitter := c.options.ReconnectJitter
-	if c.options.Secure || c.options.TLSConfig != nil {
+	encrypted := strings.Contains(c.url, "tls://") || strings.Contains(c.url, "wss://") // as one says for all of them
+	if encrypted || c.options.Secure || c.options.TLSConfig != nil {
 		jitter = c.options.ReconnectJitterTLS
 	}
 	return c.options.ReconnectWait + rand.N(max(jitter, 0)+1)
@@ -457,6 +587,25 @@ func (c *conn) connect(ctx context.Context) (*link, error) {
 		refused error       // why there was none the last time
 	)
 	o := c.options
+	o.ClosedCB = func(*nats.Conn) { close(k.told) }   // which it calls last, and always
+	if of := c.options.DisconnectedErrCB; of != nil { // nats.go says that it is lost, but not why
+		o.DisconnectedErrCB = func(nc *nats.Conn, err error) {
+			<-k.over // which it has yet to be when nats.go calls this
+			if !c.isClosing() {
+				err = k.why(nc)
+			}
+			of(nc, err)
+		}
+	}
+	o.AsyncErrorCB = func(nc *nats.Conn, sub *nats.Subscription, err error) {
+		c.hear(k, err, err == nc.LastError())
+		c.report(notice{kind: "error", tell: func(missed int) {
+			if missed > 0 {
+				err = fmt.Errorf("%d more errors, and then: %w", missed, err)
+			}
+			c.options.AsyncErrorCB(nc, sub, err)
+		}})
+	}
 	o.CustomDialer = dialer{of: c.options.CustomDialer, dial: func(network, address string) (net.Conn, error) {
 		var raw net.Conn
 		if raw, refused = c.dial(ctx, network, address); refused != nil {
@@ -466,31 +615,23 @@ func (c *conn) connect(ctx context.Context) (*link, error) {
 		k, keep = dialed, context.AfterFunc(ctx, func() { _ = dialed.Close() })
 		return dialed, nil
 	}}
-	c.working.Add(1) // until nats.go has nothing more to tell
 	nc, err := o.Connect()
 	if err != nil {
-		c.working.Done()
 		if k != nil && k.isOver() {
 			err = cmp.Or(k.err, err)
 		}
 		return nil, cmp.Or(refused, err) // nats.go does not say what it was if nobody was there
 	}
 	keep()
-	k.nc = nc
-	handle := nc.ErrorHandler() // of the program, or one of nats.go that prints it
-	nc.SetErrorHandler(func(nc *nats.Conn, sub *nats.Subscription, err error) {
-		c.hear(k, err)
-		c.report(func() { handle(nc, sub, err) })
-	})
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	k.heard = append(k.heard, nc.LastError()) // which only the other one was told, if there is any
+	k.nc, k.kept = nc, nc.LastError() // of a server before this one, of which nobody is told
 	return k, nil
 }
 
-// use has everybody subscribe who listens, for as long as k is there. It returns why that is
-// over.
-func (c *conn) use(ctx context.Context, k *link, tried func()) error {
+// use has everybody subscribe who listens, for as long as k is there. It returns whether the server has read
+// all that was sent by then.
+func (c *conn) use(ctx context.Context, k *link, tried func()) (read bool) {
 	for {
 		come, gone, known := c.changes(k)
 		for _, l := range gone { // before others come: a server allows only so many
@@ -503,18 +644,43 @@ func (c *conn) use(ctx context.Context, k *link, tried func()) error {
 		c.ask(k, come, tried)
 		select {
 		case <-c.changing:
+			continue
 		case <-k.over:
-			why := cmp.Or(k.err, k.nc.LastError())
-			k.nc.Close()
-			return why
 		case <-ctx.Done():
 			// Once the server has answered, it has read what was sent before. If the connection
 			// ended while something was coming in, the rest of that would be lost.
-			_ = k.nc.FlushTimeout(math.MaxInt64) // or k is over, since Close waits only for so long
-			k.nc.Close()
-			return nil
+			if c.withdraw(k); k.nc.FlushTimeout(math.MaxInt64) == nil {
+				return true
+			}
+			<-k.over // since Close waits only for so long
+		}
+		return false
+	}
+}
+
+// withdraw has the server send no more requests, and returns once those that it has sent are answered. It gives
+// each to one program. So if the connection ended before that, whoever has sent one would wait for nothing.
+func (c *conn) withdraw(k *link) {
+	c.mu.Lock()
+	all := slices.Collect(maps.Keys(c.listeners))
+	c.mu.Unlock()
+	var handed []<-chan struct{} // each is closed once nats.go has handed on the last request to a procedure
+	for _, l := range all {
+		if l.queue != "" && l.sub != nil { // or k is over
+			last := make(chan struct{})
+			l.sub.SetClosedHandler(func(string) { close(last) })
+			_ = l.sub.Drain()
+			handed = append(handed, last)
 		}
 	}
+	for _, last := range handed {
+		select {
+		case <-last:
+		case <-k.over:
+			return
+		}
+	}
+	c.handling.Wait()
 }
 
 // changes returns who has come and who has gone since it was called last, which is everybody if k
@@ -554,7 +720,7 @@ func (c *conn) changes(k *link) (come, gone []*listener, known chan<- struct{}) 
 func (c *conn) ask(k *link, come []*listener, asked func()) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	k.told = append(k.told, come...)
+	k.come = append(k.come, come...)
 	if !k.asking {
 		k.asking = true
 		c.working.Go(func() {
@@ -576,9 +742,8 @@ func (c *conn) ask(k *link, come []*listener, asked func()) {
 // it need longer, somebody who is refused is said to work for a moment.
 func (c *conn) confirm(k *link) bool {
 	c.mu.Lock()
-	asked := k.told
-	k.told, k.asking = nil, len(asked) > 0
-	k.heard = k.heard[len(k.heard)-1:]
+	asked := k.come
+	k.come, k.asking, k.heard = nil, len(asked) > 0, []error{k.kept}
 	c.mu.Unlock()
 	if len(asked) == 0 {
 		return false
@@ -624,15 +789,22 @@ func (c *conn) answered(k *link, asked []*listener, last error) bool {
 }
 
 // hear takes note of what nats.go passes on, and has those told whom the server refuses. They
-// are asked for again on the next connection.
-func (c *conn) hear(k *link, err error) {
+// are asked for again on the next connection. If nats.go has it for its last error, that is kept.
+func (c *conn) hear(k *link, err error, kept bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !k.asking {
-		k.heard = nil // since what comes last is all that anybody will ask for
+	if kept {
+		k.kept = err
 	}
-	k.heard = append(k.heard, err)
+	if k.asking { // or nobody will ask for more than that
+		k.heard = append(k.heard, err)
+	}
 	signal(k.hearing)
+	for _, out := range []error{nats.ErrAuthorization, nats.ErrAuthExpired, nats.ErrAuthRevoked, nats.ErrAccountAuthExpired} {
+		if errors.Is(err, out) {
+			k.out = err
+		}
+	}
 	if c.link != k {
 		return // it is over
 	}
@@ -665,12 +837,32 @@ func (c *conn) hears(k *link, l *listener) bool {
 	return c.link == k && (l.deaf == nil || l.deaf == errUnanswered || errors.Is(l.deaf, nats.ErrMaxSubscriptionsExceeded))
 }
 
+// again has l told once more that it fails, if the server has refused it. The request that has just been answered
+// may have come before that and begun after it was said, and then it has said that l works.
+func (c *conn) again(k *link, l *listener) {
+	if c.hears(k, l) {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.link == k { // or there is more to come that is said of l
+		c.fail([]*listener{l}, l.deaf)
+	}
+}
+
 // unreadable returns the subject that the program may not read, if that is what err says.
 // nats.go has it nowhere but in the text.
 func unreadable(err error) (subject string) {
 	_, said, _ := strings.Cut(err.Error(), "Subscription to ")
 	_, _ = fmt.Sscanf(said, "%q", &subject)
 	return subject
+}
+
+// isClosing reports whether the program is about to end the connection itself.
+func (c *conn) isClosing() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.closing
 }
 
 // apart has everybody told that there is no connection, and why.
@@ -686,7 +878,7 @@ func (c *conn) apart(why error) {
 func (c *conn) finish() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.link, c.why, c.closed = nil, nats.ErrConnectionClosed, true
+	c.link, c.why = nil, nats.ErrConnectionClosed
 }
 
 // come adds l to those who listen. It does not wait for the server.

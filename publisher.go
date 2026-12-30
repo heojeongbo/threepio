@@ -29,9 +29,12 @@ func NewPublisher[T any](n *Node, t Topic[T], opts ...Option) *Publisher[T] {
 // ctx ends, and when the node closes.
 //
 // An error that is [ErrNotSent] says that nobody gets v. With any other it may have left.
+// On a retained topic it is no error that there is no connection: v leaves once there is
+// one, and if there never is, only [Node.Close] says so.
 //
 // v is the caller's again when Send returns. Messages sent by one goroutine go
-// out in the order it sent them.
+// out in the order it sent them. Whether a program that reads the topic as well hears
+// its own is up to the transport.
 func (p *Publisher[T]) Send(ctx context.Context, v *T) error {
 	if err := p.enter(ctx, v == nil); err != nil {
 		return err

@@ -26,14 +26,15 @@
 //   - Whether ctx has ended is looked at before Open is called, and again after it. So
 //     Open only has to when it waits for something.
 //   - Every message, request and answer is decoded by the package. What a program's own
-//     decoder says is never taken for what became of the message.
+//     decoder says is never taken for what became of a request.
 //   - When Close is called, every [Send] and [Call] has returned, every
-//     subscription has been stopped, and every request has been answered. Nothing
-//     of that starts afterwards. A request that still comes in is refused.
+//     subscription has been stopped, and every request that a handler has taken has been
+//     answered. Nothing of that starts afterwards. A request that still comes in is refused,
+//     so an [Answer] can be under way by then, or begin.
 //
 // # What a driver must do
 //
-//   - Refuse at declaration what it cannot honour, with an error that wraps
+//   - Refuse at declaration what the transport cannot do, with an error that wraps
 //     [errors.ErrUnsupported]. An endpoint that is accepted and then quietly
 //     treated as something less is the failure this package exists to prevent.
 //   - Keep a topic and a procedure of the same name apart: they are two endpoints. A
@@ -75,6 +76,11 @@
 //     while there is no connection, a broker that has forgotten it is given it
 //     again, and a subscription that missed it hears it. A program sends one
 //     only when something changes, so there is no next one to make up for it.
+//   - Deliver [Deleted] to whoever receives a retained topic as one, once the transport says
+//     that this message is gone, and give it to nobody any more. Otherwise it goes on being true
+//     for a program that has read it, and for one that subscribes only now it is not.
+//   - Say so when it closes if something that it has taken may not have arrived. See
+//     [Driver].
 package driver
 
 import (
@@ -105,6 +111,10 @@ type Endpoint struct {
 	// It is meant for a topic with one publisher, for as long as that is there.
 	// Which message is the last one of several publishers, and whether it
 	// outlives the program that sent it, is not the same on every transport.
+	//
+	// Nor is whether it can be deleted, which package threepio has no way to do. What is deleted by
+	// other means is gone for whoever subscribes later, and for a State, if the driver hears of it:
+	// see [Deleted].
 	Retained bool
 
 	// Procedure says that it is a procedure and not a topic, which can have the same name. It
@@ -120,7 +130,7 @@ type Reading struct {
 	// counts.
 	//
 	// It lets a driver do less work: poll only that often, or leave out
-	// messages a newer one has replaced. The last message is never left out,
+	// messages a newer one has replaced. The last message is not one of those,
 	// however long nothing follows it. A driver with nothing to gain ignores
 	// Every, and the program still gets no more than it asked for.
 	Every time.Duration
@@ -140,6 +150,12 @@ type Driver interface {
 	// Close disconnects and releases everything the driver holds, declared
 	// endpoints, messages and goroutines included. What [Send] and [Answer] have taken goes
 	// out first, unless there is no connection, which Close does not wait for.
+	//
+	// It returns an error if some of that may not have arrived, as far as the driver can tell.
+	// So it does if the connection is lost just then, if a broker does not say in time that it
+	// has read all of it, and if there is the last message of a retained topic that has yet to
+	// leave. It says nothing of what was on its way when a connection was lost before that:
+	// [Sink.Fail] does, to a program that reads or serves anything.
 	Close() error
 }
 
@@ -154,8 +170,8 @@ type Publisher interface {
 //
 // It may be called from several goroutines at once, and messages sent by one of
 // them go out in that order. It keeps no reference to v after returning. It
-// gives up when ctx ends, and what has not left by then does not any more, nor is it
-// kept for later.
+// gives up when ctx ends, with an error that wraps ctx.Err() and not [context.Cause], as for a
+// [Call]. What has not left by then does not any more, nor is it kept for later.
 type Send func(ctx context.Context, v any) error
 
 // Subscriber is a [Driver] that can receive the messages of a topic.
@@ -226,7 +242,7 @@ type Caller interface {
 // When ctx ends first it returns at once, with an error that wraps ctx.Err(); an answer
 // that arrives after that is dropped. It does not wrap [context.Cause], which is the
 // program's own, and can be what became of another request. A request that has not left
-// by then does not any more.
+// by then does not any more, which the driver makes sure of with [Leaving].
 //
 // An error says what is known about the request. One that wraps [ErrNotSent]
 // says that nobody got it and nobody will, one that wraps [ErrRefused] that the
@@ -257,7 +273,8 @@ type Handler interface {
 	Handle(ctx context.Context, req Message, answer Answer)
 
 	// Fail reports that requests do not arrive, such as when a broker refuses the
-	// procedure. The next one that is answered says that they do again.
+	// procedure. The next one that is answered says that they do again. If that has
+	// come before, and is only handled now, call Fail once more after it.
 	Fail(err error)
 
 	// Recover reports the same without a request, as [Sink.Recover] does.

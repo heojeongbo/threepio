@@ -59,7 +59,18 @@ func New(conn net.PacketConn, peer net.Addr) driver.Driver {
 	}
 }
 
+// largest is what no datagram is larger than.
+const largest = 64 << 10
+
 func (d *udp) Open(context.Context) error {
+	// The socket has kept what was sent before the program was there to take it.
+	_ = d.conn.SetReadDeadline(time.Now().Add(10 * time.Millisecond))
+	for buf := make([]byte, largest); ; {
+		if _, _, err := d.conn.ReadFrom(buf); err != nil {
+			break
+		}
+	}
+	_ = d.conn.SetReadDeadline(time.Time{})
 	d.reading.Go(d.read)
 	return nil
 }
@@ -136,7 +147,7 @@ func (d *udp) DeclareSubscriber(ep driver.Endpoint, _ driver.Reading) (driver.Re
 
 // read delivers what arrives until the socket is closed.
 func (d *udp) read() {
-	buf := make([]byte, 64<<10) // no datagram is larger
+	buf := make([]byte, largest)
 	for {
 		n, _, err := d.conn.ReadFrom(buf)
 		if errors.Is(err, net.ErrClosed) {

@@ -26,9 +26,9 @@ import (
 //	}
 //
 // Declaring first is what lets a transport that fixes its endpoints as it
-// starts be used like one that does not, and what puts every endpoint that
-// cannot work in the error of one call at startup. Several goroutines may declare at
-// once, and have to be done before Open is called: what comes after that is too late.
+// starts be used like one that does not, and what puts everything that the transport
+// cannot do in the error of one call at startup. Several goroutines may declare at once,
+// and have to be done before Open is called: what comes after that is too late.
 type Node struct {
 	// Hooks observe the node. Set them before Open.
 	Hooks Hooks
@@ -38,10 +38,6 @@ type Node struct {
 	// ctx ends when the node closes, and every send, call and handler with it.
 	ctx    context.Context
 	cancel context.CancelCauseFunc
-
-	// ready is closed once Open has succeeded. A request that arrives while
-	// Open is still at it waits for that.
-	ready chan struct{}
 
 	// opening counts the Open in progress, and whoever declares something too late, with
 	// what each of them tells the hooks, for Close to wait for. It grows only under mu,
@@ -56,6 +52,9 @@ type Node struct {
 	feeds   []opener
 	served  []string    // the procedures that have a handler
 	refused []*endpoint // what cannot be used; once Open runs, it alone adds to it
+	unsaid  []error     // what has gone wrong since the node began to close, for Close to tell
+
+	ready chan struct{} // closed once Open has succeeded
 
 	// busy counts the sends, calls and handlers in progress. It grows only
 	// under mu and while the phase is open, so Close can wait for it.
@@ -131,6 +130,8 @@ type Hooks struct {
 	// handler returns one, or an answer does not get out. It is not called again for
 	// that endpoint until it has recovered, so what fails a hundred times a second is
 	// said once. What ends because the node closes has not failed.
+	//
+	// What is only sent on or called does not, as whoever does that gets the error.
 	Failing func(ep Endpoint, err error)
 
 	// Recovered is called when an endpoint that Failing was called for works again:
@@ -156,9 +157,16 @@ func New(d driver.Driver) *Node {
 //
 // It fails if the transport cannot be opened, if any endpoint is declared wrongly,
 // and if any that is not [Optional] cannot be used, with an error that names all
-// of those. The node is closed then. ctx bounds opening and nothing after it: if it
-// ends before all of that is done, that is an error too. Then the hooks are told, and
-// if it ends as late as that it makes no difference.
+// of those. Only that a state cannot be received is found later than the rest, and so not
+// if there is any other. The node is closed then.
+//
+// What only the other side knows is no error of Open, but told to [Hooks.Failing]: that a
+// broker refuses something, or that there is no connection yet, for which the program need
+// not wait.
+//
+// ctx bounds opening and nothing after it: if it ends before all of that is done, that is
+// an error too. Then the hooks are told, and if it ends as late as that it makes no
+// difference.
 func (n *Node) Open(ctx context.Context) error {
 	if err := n.begin(); err != nil {
 		return err
@@ -244,9 +252,11 @@ func (n *Node) connect(ctx context.Context) error {
 // Close ends every subscription, send, call and handler, waits for them, and
 // closes the transport. An Open in progress is given up.
 //
-// It returns what went wrong on the way, and the same error every time it is
-// called. It waits for handlers, so it must not be called from one, nor from a hook,
-// and a handler that takes no notice of its ctx keeps it waiting.
+// It returns what went wrong on the way, such as that what was sent last may not have
+// arrived, that the answer of a handler did not get out, or that the connection was lost
+// while it waited for one. It returns the same error every time it is called. It waits for
+// handlers, so it must not be called from one, nor from a hook, and a handler that takes no
+// notice of its ctx keeps it waiting.
 func (n *Node) Close() error {
 	if n.end() {
 		defer close(n.closed)
@@ -275,7 +285,17 @@ func (n *Node) shut() error {
 		errs = append(errs, f.close())
 	}
 	n.busy.Wait()
+	n.mu.Lock()
+	errs = append(errs, n.unsaid...)
+	n.mu.Unlock()
 	return errors.Join(append(errs, n.d.Close())...)
+}
+
+// lose has Close return err, unless it is past that and the driver closes, which then says so itself.
+func (n *Node) lose(err error) {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	n.unsaid = append(n.unsaid, err)
 }
 
 // enter counts one use of the node, which Close waits for. Unless it fails,
@@ -288,6 +308,25 @@ func (n *Node) enter() error {
 	}
 	n.busy.Add(1)
 	return nil
+}
+
+// firstWord is how long a request that arrives before the node is open waits for that. There
+// can be some as soon as the transport is, which is hardly a moment sooner, unless another
+// transport of the program takes its time.
+const firstWord = time.Second
+
+// admit is enter for a request, which it has wait for that long.
+func (n *Node) admit() error {
+	err := n.enter()
+	if !errors.Is(err, ErrNotOpen) {
+		return err
+	}
+	select {
+	case <-n.ready:
+	case <-n.ctx.Done():
+	case <-time.After(firstWord):
+	}
+	return n.enter()
 }
 
 // bind returns a ctx for the driver, which also ends with the node.

@@ -1,5 +1,133 @@
 # Changelog
 
+## v0.6.0 — 2026-12-31
+
+A program needs no change, and a driver none to compile. But package `driver` asks for three things
+that it did not, or not as plainly, and `drivertest` checks them. So a driver that has passed until
+now may fail. It is to say what becomes of the last message of a retained topic once somebody has
+deleted it, to have `Close` say so if something may be lost, and to ask `driver.Leaving` right before
+a request leaves.
+
+New:
+
+- `Client.CallThrough` is for a request that cannot be taken back once it has left, such as one that
+  switches a machine off. Until then it can be given up like any other. After that it waits for what
+  becomes of the request, for no longer than the client's timeout. When that is a driver says with
+  `driver.Leaving`. On one that does not, `CallThrough` is `Call`.
+- `ErrUnserved` is why a request was not sent if nobody serves the procedure. It comes with
+  `ErrNotSent`, so whoever asks for that finds it as before. The network in memory says so, and the
+  driver for NATS. An MQTT broker does not know.
+- `driver.Deleted` says of a retained topic that its last message is gone, as whoever looks after a
+  broker can have it. It is a message that keeps its place among the others. After it a `State` has
+  none, whoever subscribes later does not hear the one that is gone, and what waited for `Every` is
+  not handed out. Until now a program went on with it, and only somebody who asked the broker anew
+  heard nothing. A subscription that was there before is not told, and the package still has no way
+  to delete a message itself.
+- `memory.Network.Delete` does that in a test, and `drivertest.Suite.Delete` says how others do it
+  on the transport of a driver.
+- `drivertest` has 99 checks, and had 35. Of 94 drivers that were wrong on purpose and passed, it
+  finds 90 now. With `Suite.Encoding` it has something happen just as a message is encoded, such as
+  that the program gives it up, and `drivertest.Codec` is a codec that does that. A driver for a
+  transport on which it is settled beforehand who serves what can be checked as well.
+- The `Close` of a driver, and with it that of a `Node`, returns an error if something that was
+  sent may not have arrived, as far as the driver can tell: the connection was lost just then, the
+  broker did not say in time that it had read all of it, or no broker has got the last message of a
+  retained topic.
+
+Fixed:
+
+- `Mux` went on using the slice of routes that it was given. If the program put the driver of another
+  node into the same slice, closing the first node closed that one, and left its own open.
+- An answer that did not get out as the node closed was lost without a word: whoever had asked heard
+  nothing, and neither did the program that had done what was asked. So was what had been sent just
+  before, if the connection was lost while the node waited for a handler. Now `Close` returns an error
+  for both.
+- A request that arrived while a node was opening waited for that, however long it took, and was
+  handled then, although nobody waited for the answer any more. That can take long if the node has
+  several transports, one of which takes its time. Now such a request is refused after a second.
+- If a driver said that an answer had been lost with a connection, and there was another one by then,
+  the procedure was said to fail until the next request. And one whose responses could not be sent
+  was said to work again whenever it refused a request.
+- If the decoder of a program panicked while the program subscribed, and it went on all the same, the
+  topic was received from then on, whether anybody read it or not.
+- `Message.At` was the time when `Hooks.Recovered` had returned, if a message was what ended a
+  failure, and not that when it arrived.
+- `Mux` without a fallback panicked in `Open`. Now it refuses what no route matches. And `Under` made
+  a name of none, which `Open` did not find.
+- If an answer came just as whoever had asked gave up, the network in memory left it to chance which
+  of the two they heard. Now it is the answer.
+- The driver for UDP in `examples` handed on what its socket had kept from before it was opened.
+
+Both drivers in `examples/brokers` have changed as well. Whoever has copied one wants the new one.
+
+Fixed in both:
+
+- A request that the broker gave to a program just as that closed got no answer. Now the driver
+  withdraws what it serves before anything else, and answers what has come by then.
+- `Close` said nothing if the broker had not read all that was sent by the time that it gave up, or if
+  the connection was lost just then. Now it returns an error.
+- The options of the NATS driver, and the servers, the password and the will of the MQTT driver, were
+  read from what is the program's once the driver opened. A program that used the same slice again,
+  for another driver, had both connect the same way.
+- A procedure that the broker had just refused could be said to work again, if a request from before
+  that was handled only then.
+
+Fixed in the MQTT driver:
+
+- A network that took nothing any more, and still brought something, was never given up. Each
+  `Send` waited until its context ended, and the program was not told that anything was wrong. Now
+  the connection is over if 64 KB have not left within one and a half times `KeepAlive`, whatever
+  comes in.
+- When somebody had the last message of a topic deleted, whoever had read it went on with it. And a
+  message of no bytes on a retained topic was taken for that and left out, whether it was meant so
+  or not.
+- A program with an `AuthMethod` and no `AuthHandler` panicked once the broker had let it in.
+- From the second connection on, a broker began with what nobody read any more, and some did not let in
+  a program without a client id.
+- On a broker that sends a message once for all the subscriptions that it matches, a program that also
+  read a pattern such as `{all...}` got no answers.
+- An attempt to connect had 2 seconds, so where that takes longer there never was a connection. Now it
+  has 10, unless the program says otherwise. `Open` still waits for no more than 2.
+- What was sent on several retained topics while there was no connection left in any order after that, and
+  could arrive after something newer.
+- A retained message that was given up while it was being written was kept for the next connection.
+- A request that asks for its answer on an impossible topic ended the connection of whoever answered it.
+- If a broker was in the middle of an exchange at QoS 2, `Close` took 5 seconds.
+- The error of an attempt to connect had the password in it, if that is part of the address.
+- `Open` returned nil for the address of a websocket with a user in it, which cannot be connected to.
+- Each connection left 100 to 200 bytes behind.
+
+Fixed in the NATS driver:
+
+- What the `nats.ErrorHandler`, or another handler of the program, had yet to hear of took as much
+  memory as there was, if it needed longer for one than it took until the next. Now no more than
+  1000 of them wait. After that it hears how many errors it has missed, and what has become of the
+  connection in the end.
+- A program that stood still for some seconds just as it was sending something lost its connection,
+  although nothing was wrong with it.
+- If the first of several servers refused the program and the next took it, `Open` waited until its
+  context ended, and after that every call ended with `ErrNotSent`.
+- After some errors, such as one of JetStream if the program uses the connection for that as well,
+  nobody who began to read or to serve later was told that it works.
+- If the server ended the connection while something was being written, the program heard of a broken
+  pipe, and not why, such as that the message was too large. And one whose credentials had expired
+  heard of the end of a file.
+- A message on a subject with a `/` in it, which no program with this driver sends, arrived under the
+  name of another topic.
+- `Open` returned nil for options that contradict each other, such as a `nats.UserInfo` and a
+  `nats.UserInfoHandler`.
+- A `nats.CustomDialer` that had a `DialContext` from another type was not asked for connections. A
+  `nats.DisconnectErrHandler` never heard why one was lost, and `nats.NoCallbacksAfterClientClose` made
+  no difference. And a server at a `tls://` address was tried again after 100 milliseconds instead of
+  a second.
+
+In the documents: how to write a call, and what a driver throws away as it opens; that a request which
+has left can still be late, and that one of several servers refuses some as it closes; what NATS servers
+and MQTT brokers do that no driver can make up for; what a broker does not say of a message that is
+gone, why a broker that stops to read on purpose is given up, that the last message of a topic arrives
+once more after a lost connection, what `Open` cannot find, what an error means that is none of the
+three, and some sentences that promised more than there is.
+
 ## v0.5.1 — 2026-12-30
 
 No code of the package has changed, but both drivers in `examples/brokers` have. Whoever has

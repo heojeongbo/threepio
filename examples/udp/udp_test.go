@@ -23,6 +23,13 @@ type reading struct{ Celsius float64 }
 
 var temperature = threepio.Topic[reading]{Name: "greenhouse/temperature"}
 
+// sample is a reading for the suite, which is told by codec when one is encoded.
+type sample reading
+
+var codec = drivertest.Codec{Codec: driver.JSON}
+
+func (s sample) MarshalJSON() ([]byte, error) { return codec.Marshal(reading(s)) }
+
 func listen(t testing.TB) net.PacketConn {
 	t.Helper()
 	conn, err := net.ListenPacket("udp", "127.0.0.1:0")
@@ -80,14 +87,15 @@ func (s *socket) SetWriteDeadline(t time.Time) error {
 
 func TestDriver(t *testing.T) {
 	var x, y *socket // of the check that runs
-	drivertest.Suite[reading, struct{}, struct{}]{
+	drivertest.Suite[sample, struct{}, struct{}]{
 		Pair: func(t testing.TB) (a, b driver.Driver) {
 			x, y = newSocket(listen(t)), newSocket(listen(t))
 			return udp.New(x, y.LocalAddr()), udp.New(y, x.LocalAddr())
 		},
-		Topic:   driver.Endpoint(temperature),
-		Pattern: driver.Endpoint{Name: "{where}/temperature"},
-		Message: func(i int) *reading { return &reading{Celsius: float64(i)} },
+		Topic:    driver.Endpoint(temperature),
+		Pattern:  driver.Endpoint{Name: "{where}/temperature"},
+		Message:  func(i int) *sample { return &sample{Celsius: float64(i)} },
+		Encoding: codec.Encoding,
 		Interrupt: func(testing.TB, driver.Driver, driver.Driver) (mend func()) {
 			drainX, drainY := x.fill(), y.fill()
 			return func() { drainX(); drainY() }
@@ -162,7 +170,12 @@ func TestDriver_Send(t *testing.T) {
 type loop struct {
 	net.PacketConn // of which only the following is used
 	datagrams      chan []byte
+	empty          chan struct{} // has room for whoever is to find it so
 	closed         chan struct{}
+}
+
+func newLoop() loop {
+	return loop{datagrams: make(chan []byte), empty: make(chan struct{}, 1), closed: make(chan struct{})}
 }
 
 func (l loop) WriteTo(p []byte, _ net.Addr) (int, error) {
@@ -174,9 +187,19 @@ func (l loop) ReadFrom(p []byte) (int, net.Addr, error) {
 	select {
 	case d := <-l.datagrams:
 		return copy(p, d), nil, nil
+	case <-l.empty:
+		return 0, nil, os.ErrDeadlineExceeded
 	case <-l.closed:
 		return 0, nil, net.ErrClosed
 	}
+}
+
+// SetReadDeadline has the next ReadFrom find nothing by then.
+func (l loop) SetReadDeadline(t time.Time) error {
+	if !t.IsZero() {
+		l.empty <- struct{}{}
+	}
+	return nil
 }
 
 func (l loop) Close() error {
@@ -191,7 +214,7 @@ func TestDriver_SendWaits(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				x := require.New(t)
-				conn := newSocket(loop{datagrams: make(chan []byte), closed: make(chan struct{})})
+				conn := newSocket(newLoop())
 				n := threepio.New(udp.New(conn, nil))
 				defer n.Close()
 				p := threepio.NewPublisher(n, temperature)

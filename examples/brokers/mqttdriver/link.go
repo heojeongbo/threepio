@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"maps"
 	"math"
 	"net"
 	"net/url"
@@ -18,6 +17,7 @@ import (
 	"time"
 
 	"github.com/eclipse/paho.golang/autopaho"
+	"github.com/eclipse/paho.golang/autopaho/queue"
 	"github.com/eclipse/paho.golang/packets"
 	"github.com/eclipse/paho.golang/paho"
 	"github.com/eclipse/paho.golang/paho/log"
@@ -32,19 +32,22 @@ import (
 // subscription of whoever is to hear what comes of it.
 
 // link is a connection to a broker. It is over for good once something could not be written, or
-// nothing has moved on it for too long.
+// nothing has come in on it for too long, or nothing has left.
 type link struct {
 	net.Conn
 	writing chan struct{} // that of the driver
 
-	quiet    *time.Timer   // ends it unless the broker says something in time
-	patience time.Duration // how long it may be silent
+	quiet    *time.Timer   // ends it unless the broker says something in time, and takes what it is sent
+	patience time.Duration // how long it may do neither
 	late     atomic.Bool   // it had next to no time left as of the last look
 	up       atomic.Bool   // the two are connected, and that counts
 
 	begun time.Time
 	last  atomic.Int64 // when the broker said something last, in nanoseconds since then
 	held  atomic.Int64 // how many of them it has been since that what was written had to wait
+	since atomic.Int64 // when the network was given what it has yet to take, or 0 if there is nothing
+
+	sent bool // a message or an answer has left on it. Whoever has the turn knows that.
 
 	ending sync.Once
 	over   chan struct{} // closed once it is
@@ -69,34 +72,40 @@ func newLink(conn net.Conn, writing chan struct{}, timeout time.Duration) *link 
 	return k
 }
 
-// watch has the link be over once the broker has been silent for so long, from now on.
+// watch has the link be over once the broker has been silent for so long, or has taken nothing, from now
+// on.
 func (k *link) watch(patience time.Duration) {
 	k.patience = patience
 	k.up.Store(true)
 	k.quiet.Reset(patience)
 }
 
-var errSilent = errors.New("nothing moves on it any more")
+var (
+	errSilent = errors.New("nothing comes in on it any more")
+	errStuck  = errors.New("nothing leaves on it any more")
+)
 
-// look ends k if the broker has been silent for too long, or looks again when it may have been. That
-// counts only if there was next to no time left already a moment before. Otherwise it is this program
-// that has stood still, such as on a machine that did, and it has yet to read what has come, or to ask.
-// As long as all is well there is always more left, since the broker is asked three times in that time.
+// look ends k if the broker has been silent for too long, or has taken nothing, or looks again when that
+// may be so. It counts only if there was next to no time left already a moment before. Otherwise it is
+// this program that has stood still, such as on a machine that did, and it has yet to read what has come,
+// or to ask, or to find that something has left. As long as all is well there is always more left, since
+// the broker is asked three times in that time.
 func (k *link) look() {
 	if !k.up.Load() { // the two are not even connected yet
 		_ = k.end(errSilent)
 		return
 	}
-	switch left, moment := k.left(), min(k.patience/4, 500*time.Millisecond); {
+	left, why := k.left()
+	switch moment := min(k.patience/4, 500*time.Millisecond); {
 	case left > moment:
 		k.late.Store(false)
-		k.quiet.Reset(left - moment)
+		k.quiet.Reset(min(left, k.patience) - moment) // since what is written next may be stuck by then
 	case !k.late.Swap(true):
 		k.quiet.Reset(moment)
 	case left > 0: // since what was written meanwhile had to wait
 		k.quiet.Reset(left)
 	default:
-		_ = k.end(errSilent)
+		_ = k.end(why)
 	}
 }
 
@@ -106,12 +115,19 @@ func (k *link) now() int64 { return int64(time.Since(k.begun)) }
 // that needs longer for so little can be taken for one that stands still.
 const underway = 5 * time.Second
 
-// left returns how long the broker has left to say something. It answers a ping once it has read what
-// was sent before. If that had to wait here, so did the ping, and it may well wait as long again on
-// its way, but for no more than underway.
-func (k *link) left() time.Duration {
-	held := time.Duration(k.held.Load())
-	return k.patience + held + min(held, underway) - time.Duration(k.now()-k.last.Load())
+// left returns how long the broker has left to say something, or to take what is being written if that is
+// less, and why k is over if it does not. It answers a ping once it has read what was sent before. If that
+// had to wait here, so did the ping, and it may well wait as long again on its way, but for no more than
+// underway. That something comes in says nothing of what is to leave.
+func (k *link) left() (left time.Duration, why error) {
+	now, held := k.now(), time.Duration(k.held.Load())
+	left = k.patience + held + min(held, underway) - time.Duration(now-k.last.Load())
+	if since := k.since.Load(); since > 0 {
+		if stuck := k.patience - time.Duration(now-since); stuck < left {
+			return stuck, errStuck
+		}
+	}
+	return left, errSilent
 }
 
 // Read implements [net.Conn]. As the driver sends a ping now and then, a broker that is there does
@@ -127,15 +143,18 @@ func (k *link) Read(data []byte) (int, error) {
 	return n, err
 }
 
-// piece is how many bytes are written at once.
+// piece is how many bytes are written at once, for each of which the network has as long as the broker has
+// to say something.
 const piece = 64 << 10
 
 // Write implements [net.Conn]. Whoever calls it has the turn. What takes longer than a millisecond had
 // to wait until the network took it.
 func (k *link) Write(data []byte) (written int, err error) {
 	for part := range slices.Chunk(data, piece) {
-		begun := k.now()
+		begun := max(k.now(), 1)
+		k.since.Store(begun)
 		n, err := k.Conn.Write(part)
+		k.since.Store(0)
 		written += n
 		if err != nil {
 			k.broken(err)
@@ -274,6 +293,10 @@ func (w *witness) ConnectionLost(p *packets.Disconnect) error {
 	return w.SessionManager.ConnectionLost(p)
 }
 
+// soon is how long Open waits for a connection if the program does not say how long that may take. The attempt goes
+// on after that.
+const soon = 2 * time.Second
+
 // Open implements [driver.Driver]. It waits for the first attempt to connect, so that a
 // program can send and call right away, but not for one that succeeds.
 func (d *mqtt) Open(ctx context.Context) (err error) {
@@ -291,6 +314,13 @@ func (d *mqtt) Open(ctx context.Context) (err error) {
 	running, cancel := context.WithCancel(context.Background())
 	d.cancel = cancel
 	d.working.Go(func() { d.run(running) })
+	if d.cfg.ConnectTimeout == 0 {
+		defer time.AfterFunc(soon, func() {
+			if !d.connects() {
+				d.tried()
+			}
+		}).Stop()
+	}
 	select {
 	case <-tried:
 		return nil
@@ -306,16 +336,32 @@ func (d *mqtt) settings() autopaho.ClientConfig {
 	if len(cfg.ServerUrls) == 0 {
 		cfg.ServerUrls = cfg.BrokerUrls // which is what they were called once
 	}
-	cfg.ConnectTimeout = cmp.Or(cfg.ConnectTimeout, 2*time.Second)
+	cfg.ConnectTimeout = cmp.Or(cfg.ConnectTimeout, 10*time.Second) // which is what the client library says as well
 	cfg.PacketTimeout = cmp.Or(cfg.PacketTimeout, 10*time.Second)
 	cfg.KeepAlive = cmp.Or(cfg.KeepAlive, 5) // or nobody notices a network that has gone quiet
 	cfg.PingHandler = pinger{cfg.KeepAlive}
-	cfg.CleanStartOnInitialConnection = true
 	cfg.SessionExpiryInterval = 0
 	cfg.Session = &witness{SessionManager: state.NewInMemory(), d: d}
 	cfg.OnPublishReceived = []func(paho.PublishReceived) (bool, error){d.received}
+	if cfg.AuthHandler == nil {
+		cfg.AuthHandler = nothing{}
+	}
+	if cfg.Queue == nil {
+		cfg.Queue = nothing{}
+	}
 
-	var k *link // the last one
+	var trying *url.URL
+	build := cfg.ConnectPacketBuilder
+	cfg.ConnectPacketBuilder = func(who *paho.Connect, u *url.URL) (*paho.Connect, error) {
+		trying = u
+		if build != nil {
+			var err error
+			if who, err = build(who, u); err != nil {
+				return nil, err
+			}
+		}
+		return afresh(who), nil
+	}
 	connect := cfg.AttemptConnection
 	if connect == nil {
 		connect = dial
@@ -325,11 +371,17 @@ func (d *mqtt) settings() autopaho.ClientConfig {
 		if err != nil {
 			return nil, err
 		}
-		k = newLink(conn, d.writing, cfg.ConnectTimeout)
+		k := newLink(conn, d.writing, cfg.ConnectTimeout)
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		d.made = k
 		return k, nil
 	}
 	failed := 0
 	cfg.OnConnectError = func(err error) {
+		if refused := new(autopaho.ConnackError); !errors.As(err, &refused) { // or it says the address, with a password that is in there
+			err = fmt.Errorf("failed to connect to %s: %w", trying.Redacted(), errors.Unwrap(err))
+		}
 		d.apart(err)
 		if failed++; failed >= len(cfg.ServerUrls) { // each of them has been tried
 			d.tried()
@@ -338,11 +390,11 @@ func (d *mqtt) settings() autopaho.ClientConfig {
 	var since time.Time // there is a connection, or was
 	cfg.OnConnectionUp = func(_ *autopaho.ConnectionManager, ack *paho.Connack) {
 		since = time.Now()
-		d.connected(k, ack.Properties)
+		d.connected(ack.Properties)
 		time.AfterFunc(cfg.PacketTimeout, d.tried) // since a broker may never answer
 	}
 	cfg.OnConnectionDown = func() bool {
-		d.apart(k.lost())
+		d.apart(d.latest().lost())
 		d.tried()
 		return true
 	}
@@ -363,62 +415,129 @@ func (d *mqtt) settings() autopaho.ClientConfig {
 	return cfg
 }
 
+// nothing is what the client library is given where the program has nothing for it.
+type nothing struct{}
+
+// Authenticate implements [paho.Auther]. Without one, the client library panics if a broker has let the program in
+// and names the method. If the broker asks for more than the CONNECT has said, there is no more.
+func (nothing) Authenticate(asks *paho.Auth) *paho.Auth {
+	return &paho.Auth{ReasonCode: asks.ReasonCode, Properties: &paho.AuthProperties{AuthMethod: asks.Properties.AuthMethod}}
+}
+
+// Authenticated implements [paho.Auther].
+func (nothing) Authenticated() {}
+
+// Wait implements [queue.Queue]. The one of the client library keeps something of each connection.
+func (nothing) Wait() chan struct{} { return nil }
+
+// Enqueue and Peek implement [queue.Queue].
+func (nothing) Enqueue(io.Reader) error    { return errors.ErrUnsupported }
+func (nothing) Peek() (queue.Entry, error) { return nil, queue.ErrEmpty }
+
+// afresh returns what the program says as it connects, but for the session. That is to end with the connection, and
+// none to be there from before: a broker would go on to send for it, or not let in a program without a name.
+func afresh(who *paho.Connect) *paho.Connect {
+	own := *who
+	own.CleanStart = true
+	if own.Properties != nil {
+		with := *own.Properties
+		with.SessionExpiryInterval = nil
+		own.Properties = &with
+	}
+	return &own
+}
+
 // Close implements [driver.Driver]. It waits until the broker has read what was sent, but for no longer
-// than underway.
+// than underway, and returns an error if it may not have.
 func (d *mqtt) Close() error {
 	if d.cancel == nil {
 		return nil // it has not been opened
 	}
+	d.mu.Lock()
+	d.closing, d.last = true, d.link
+	d.mu.Unlock()
 	d.cancel()
 	late := time.AfterFunc(underway, func() {
-		if k := d.current(); k != nil {
+		if k := d.latest(); k != nil {
 			_ = k.end(errors.New("the broker does not read what it was sent")) // whatever is waiting for it
 		}
 	})
 	defer late.Stop()
 	<-d.conn.Done()
-	if k := d.current(); k != nil {
+	if k := d.latest(); k != nil {
 		_ = k.Close() // since the client library does not if the program has it send no DISCONNECT
 	}
-	d.mu.Lock()
-	d.forgotten() // so that what may still arrive, as the client library says, is for nobody
-	d.mu.Unlock()
 	d.working.Wait()
 	clear(d.kept) // the program may hold on to what it has declared, and that to the driver
-	return nil
+	return d.lost
 }
 
-// leave ends the connection once the broker has answered that it sends nothing more. By then it
-// has read what was sent before. If the connection ended while something was coming in, the rest
-// of that would be lost.
-func (d *mqtt) leave() {
-	if k := d.current(); k != nil {
+// leave ends the connection once the broker has read all that was sent, and returns what may be lost all the same.
+// If there is another connection by now, it has come too late for that.
+func (d *mqtt) leave() error {
+	var unread, unsent error
+	if k := d.last; k != nil {
 		<-k.restored
-		d.writing <- struct{}{}
-		var out bytes.Buffer
-		d.mu.Lock()
-		for _, s := range d.asked {
-			k.unsubscribe(s.options.Topic, &out)
+		d.withdraw(k)
+		if sent, read := d.flush(k); sent && !read {
+			unread = fmt.Errorf("the broker may not have read what was sent last: %w", k.lost())
 		}
-		d.mu.Unlock()
-		_, _ = k.Write(out.Bytes())
-		d.confirmed(k)
-		<-d.writing
 	}
+	d.writing <- struct{}{}
+	for topic, m := range d.kept {
+		if m.on == nil {
+			unsent = fmt.Errorf("no broker has got the last message of %q", topic) // nor perhaps of others
+		}
+	}
+	<-d.writing
 	_ = d.conn.Disconnect(context.Background())
+	return errors.Join(unread, unsent)
 }
 
-func (d *mqtt) current() *link {
+// withdraw has the broker send nothing more, and returns once what it has sent before is answered. If the connection
+// ended while something was coming in, the rest of that would be lost.
+func (d *mqtt) withdraw(k *link) {
+	d.writing <- struct{}{}
+	var out bytes.Buffer
 	d.mu.Lock()
-	defer d.mu.Unlock()
-	return d.link
+	for _, s := range d.asked {
+		k.unsubscribe(s.options.Topic, &out)
+	}
+	d.mu.Unlock()
+	_, _ = k.Write(out.Bytes())
+	<-d.writing
+	d.flush(k)
+	d.mu.Lock()
+	d.changed = nil
+	d.forgotten() // so that what may still arrive is for nobody
+	d.mu.Unlock()
+	d.handling.Wait()
 }
 
-// connected has the broker told everything.
-func (d *mqtt) connected(k *link, takes *paho.ConnackProperties) {
+// connects reports whether there is a connection.
+func (d *mqtt) connects() bool {
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	careful := d.blamed
+	return d.link != nil
+}
+
+// latest returns the last connection that was made, or nil.
+func (d *mqtt) latest() *link {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.made
+}
+
+// connected has the broker told everything. It takes the turn, which restore gives back.
+func (d *mqtt) connected(takes *paho.ConnackProperties) {
+	d.writing <- struct{}{}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.closing {
+		<-d.writing
+		return
+	}
+	k, careful := d.made, d.blamed
 	d.link, d.down, d.blamed, d.takes = k, nil, false, takes
 	d.changed = slices.Clone(d.subs)
 	signal(d.changing)
@@ -462,7 +581,7 @@ func (d *mqtt) change(s *subscription) {
 
 // run has the broker told whatever there is to tell, until ctx ends.
 func (d *mqtt) run(ctx context.Context) {
-	defer d.leave()
+	defer func() { d.lost = d.leave() }()
 	for {
 		select {
 		case <-ctx.Done():
@@ -646,9 +765,9 @@ func (k *link) unsubscribe(topic string, out *bytes.Buffer) bool {
 	return true
 }
 
-// confirmed waits until the broker has read what was written, and returns false if k is over before
-// that. Whoever calls it has the turn.
-func (d *mqtt) confirmed(k *link) bool {
+// inquire asks the broker whether it has read what was written, and returns what waits until it has said so, or
+// returns false if k is over before that. Whoever calls it has the turn.
+func (d *mqtt) inquire(k *link) (confirmed func() bool) {
 	answered := make(chan struct{})
 	d.mu.Lock()
 	k.asked[roundTrip] = func(*packets.ControlPacket) { close(answered) }
@@ -656,28 +775,49 @@ func (d *mqtt) confirmed(k *link) bool {
 	// Nobody reads this, and the broker has to say so.
 	packet, _ := encode(&packets.Unsubscribe{PacketID: roundTrip, Topics: []string{requests}}, 0)
 	_, _ = k.Write(packet)
-	select {
-	case <-answered:
-		return true
-	case <-k.over:
-		return false
+	return func() bool {
+		select {
+		case <-answered:
+			return true
+		case <-k.over:
+			return false
+		}
 	}
 }
 
-// restore gives the broker what is kept. It may have been sent while there was no connection, and a
-// broker that was started again knows nothing any more. Others have their turn in between, or on a
-// slow network they would have to wait for all of it.
+// flush waits until the broker has read what was written, and returns false for read if k is over before that. It
+// says as well whether a message or an answer was among that. It does not wait in its turn, since the client library
+// may have to answer something before it reads on.
+func (d *mqtt) flush(k *link) (sent, read bool) {
+	d.writing <- struct{}{}
+	sent, confirmed := k.sent, d.inquire(k)
+	<-d.writing
+	return sent, confirmed()
+}
+
+// restore gives the broker what is kept, and the turn back that connected has taken. What was sent while there was
+// no connection goes first, in that order, or what is sent from now on would overtake it. And a broker that was
+// started again knows nothing any more. But others have their turn in between the rest, or on a slow network they
+// would have to wait for all of it.
 func (d *mqtt) restore(k *link, careful bool) {
 	defer close(k.restored)
-	d.writing <- struct{}{}
-	topics := slices.Collect(maps.Keys(d.kept))
-	<-d.writing
-	for _, topic := range topics {
-		d.writing <- struct{}{}
+	defer func() { <-d.writing }()
+	var first, rest []string
+	for topic, m := range d.kept {
+		if m.on == nil {
+			first = append(first, topic)
+		} else {
+			rest = append(rest, topic)
+		}
+	}
+	slices.SortFunc(first, func(a, b string) int { return d.kept[a].number - d.kept[b].number })
+	for i, topic := range append(first, rest...) {
+		if i >= len(first) {
+			<-d.writing
+			d.writing <- struct{}{}
+		}
 		_, _ = d.tell()
-		there := d.repeat(k, topic, careful)
-		<-d.writing
-		if !there {
+		if !d.repeat(k, topic, careful) {
 			return
 		}
 	}
@@ -691,24 +831,21 @@ func (d *mqtt) restore(k *link, careful bool) {
 // confirm each of them, and one that it ends the connection for instead is kept no longer.
 func (d *mqtt) repeat(k *link, topic string, careful bool) bool {
 	m := d.kept[topic]
-	if m == nil || m.on == k {
+	if m.Publish == nil || m.on == k {
 		return true
 	}
 	packet, _ := encode(m.Packet(), len(m.Payload)) // which has been possible before
 	if d.refusal(m.Publish, len(packet)) != nil {
 		return true // since it was sent before the broker could say so
 	}
-	if careful && !d.confirmed(k) {
+	if careful && !d.inquire(k)() {
 		return false
 	}
-	if _, err := k.Write(packet); err == nil {
-		m.on = k
-		if !careful || d.confirmed(k) {
-			return true
-		}
+	if m.bring(k, packet) == nil && (!careful || d.inquire(k)()) {
+		return true
 	}
 	if careful && errors.Is(k.err, errBlames) {
-		delete(d.kept, topic)
+		d.kept[topic] = &retained{} // so that Close can say that no broker has got it
 	}
 	return false
 }

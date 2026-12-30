@@ -9,7 +9,8 @@ import (
 )
 
 // Route gives the endpoints Match picks to Driver. A topic and a procedure can have the
-// same name, and Endpoint.Procedure says which it is asked about.
+// same name, and Endpoint.Procedure says which it is asked about. That is while the
+// endpoint is being declared, so Match declares nothing itself.
 type Route struct {
 	Match  func(ep Endpoint) bool
 	Driver driver.Driver
@@ -17,7 +18,7 @@ type Route struct {
 
 // Mux makes one transport of several, for a [Node] on all of them: each
 // endpoint belongs to the driver of the first route that matches it, or to
-// fallback if none does.
+// fallback if none does. That can be nil, and then such an endpoint is refused.
 //
 //	d := threepio.Mux(newer, threepio.Route{Match: isLegacy, Driver: older})
 //
@@ -28,9 +29,11 @@ type Route struct {
 // A pattern is one endpoint too, and reads the topics of one driver. For topics that
 // are spread over several, read each with a pattern that belongs to it.
 //
-// Each driver appears once. Opening opens them all, and fails if one does.
+// Name each driver once, since it is opened and closed as often. Opening opens them all,
+// and fails if one does.
 func Mux(fallback driver.Driver, routes ...Route) driver.Driver {
-	return &mux{fallback: fallback, routes: routes}
+	// Since the program may go on to use the same slice for another node.
+	return &mux{fallback: fallback, routes: slices.Clone(routes)}
 }
 
 type mux struct {
@@ -55,7 +58,10 @@ func (m *mux) pick(ep Endpoint) driver.Driver {
 }
 
 func (m *mux) drivers() []driver.Driver {
-	ds := []driver.Driver{m.fallback}
+	var ds []driver.Driver
+	if m.fallback != nil {
+		ds = append(ds, m.fallback)
+	}
 	for _, r := range m.routes {
 		ds = append(ds, r.Driver)
 	}

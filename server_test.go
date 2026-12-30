@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -17,8 +18,12 @@ import (
 	"github.com/heojeongbo/threepio/memory"
 )
 
-// lastWord is how long a node that closes waits for its answers to leave.
-const lastWord = time.Second
+const (
+	// firstWord is how long a request waits for the node to be open.
+	firstWord = time.Second
+	// lastWord is how long a node that closes waits for its answers to leave.
+	lastWord = time.Second
+)
 
 func TestHandle(t *testing.T) {
 	t.Run("the program hears that it did not answer, and that it does again", func(t *testing.T) {
@@ -105,15 +110,15 @@ func TestHandle(t *testing.T) {
 			answered := make(chan error, 1)
 
 			// The transport is open a while before the node is.
-			var b *threepio.Node
-			b = newNode(t, faulty.Driver{OnOpen: func(ctx context.Context, next func(context.Context) error) error {
+			waits := false
+			b := newNode(t, faulty.Driver{OnOpen: func(ctx context.Context, next func(context.Context) error) error {
 				err := next(ctx)
 				go func() {
 					_, err := c.Call(t.Context(), &valveRequest{30})
 					answered <- err
 				}()
 				synctest.Wait()
-				x.Empty(answered)
+				waits = len(answered) == 0
 				return err
 			}}.On(net.Driver()))
 			p := threepio.NewPublisher(b, temperature)
@@ -124,8 +129,47 @@ func TestHandle(t *testing.T) {
 				}
 				return set(ctx, req)
 			})
+			start := time.Now()
 			open(t, b)
+			x.True(waits)
 			x.NoError(<-answered)
+			x.Zero(time.Since(start), "and no longer")
+		})
+	})
+	t.Run("but not for long", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			x := require.New(t)
+			net := memory.NewNetwork(driver.JSON)
+			a := newNode(t, net.Driver())
+			c := threepio.NewClient(a, setValve, time.Hour)
+			open(t, a)
+
+			// Two transports, one of which takes its time.
+			slow := faulty.Driver{OnOpen: func(ctx context.Context, next func(context.Context) error) error {
+				time.Sleep(time.Minute)
+				return next(ctx)
+			}}
+			b := newNode(t, threepio.Mux(net.Driver(), threepio.Route{
+				Match:  func(ep threepio.Endpoint) bool { return !isValve(ep) },
+				Driver: slow.On(memory.NewNetwork(driver.JSON).Driver()),
+			}))
+			var opened atomic.Int64
+			threepio.Handle(b, setValve, func(ctx context.Context, req *valveRequest) (*valveResponse, error) {
+				opened.Add(1)
+				return set(ctx, req)
+			})
+			go func() { _ = b.Open(t.Context()) }()
+			synctest.Wait()
+
+			start := time.Now()
+			_, err := c.Call(t.Context(), &valveRequest{100})
+			x.ErrorIs(err, threepio.ErrRefused)
+			x.ErrorContains(err, "the node is not open")
+			x.Equal(firstWord, time.Since(start))
+			time.Sleep(time.Hour)
+			x.Zero(opened.Load(), "whoever has asked for that is gone")
+			_, err = c.Call(t.Context(), &valveRequest{100})
+			x.NoError(err)
 		})
 	})
 	t.Run("a request that arrives while the node fails to open is not served", func(t *testing.T) {
@@ -151,10 +195,12 @@ func TestHandle(t *testing.T) {
 				return nil, nil
 			})
 
+			start := time.Now()
 			x.ErrorIs(b.Open(t.Context()), errFault)
 			err := <-answered
 			x.ErrorIs(err, threepio.ErrRefused)
 			x.ErrorContains(err, "the node is closed")
+			x.Zero(time.Since(start), "it does not wait any longer")
 		})
 	})
 	t.Run("the node closing ends the handler's context, and waits for it", func(t *testing.T) {
@@ -317,10 +363,114 @@ func TestHandle_Answer(t *testing.T) {
 			time.Sleep(time.Hour) // which is no reason to give up
 
 			start := time.Now()
-			x.NoError(b.Close())
+			err := b.Close()
 			x.Equal(lastWord, time.Since(start))
 			x.ErrorIs(gaveUp, context.Canceled)
+			x.ErrorIs(err, threepio.ErrClosed)
+			x.ErrorContains(err, `serve "greenhouse/valve/set": answer: the node is closed`, "whoever asked hears nothing")
 			x.Empty(failing.all(), "it was told to end")
+		})
+	})
+	t.Run("a request that comes too late is nobody's loss", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			x := require.New(t)
+			var h driver.Handler
+			c, b := serving(t, faulty.Driver{OnHandle: func(next driver.Handler) driver.Handler {
+				h = next
+				return next
+			}})
+			threepio.Handle(b, setValve, func(ctx context.Context, req *valveRequest) (*valveResponse, error) {
+				time.Sleep(time.Minute)
+				return set(ctx, req)
+			})
+			open(t, b)
+			go func() { _, _ = c.Call(t.Context(), &valveRequest{30}) }()
+			synctest.Wait()
+			closed := make(chan error, 1)
+			go func() { closed <- b.Close() }()
+			synctest.Wait()
+
+			var refusal error
+			h.Handle(t.Context(), driver.Encoded{Data: []byte(`{}`), Codec: driver.JSON}, func(_ context.Context, _ any, err error) error {
+				refusal = err
+				return errFault // which does not get out either
+			})
+			x.ErrorIs(refusal, threepio.ErrClosed)
+			x.NoError(<-closed)
+		})
+	})
+	t.Run("a connection that is lost meanwhile may have taken more with it", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			x := require.New(t)
+			var said log
+			var h driver.Handler
+			c, b := serving(t, faulty.Driver{OnHandle: func(next driver.Handler) driver.Handler {
+				h = next
+				return next
+			}})
+			b.Hooks = said.trouble()
+			threepio.Handle(b, setValve, func(ctx context.Context, req *valveRequest) (*valveResponse, error) {
+				time.Sleep(time.Minute)
+				return set(ctx, req)
+			})
+			open(t, b)
+			go func() { _, _ = c.Call(t.Context(), &valveRequest{30}) }()
+			synctest.Wait()
+			closed := make(chan error, 1)
+			go func() { closed <- b.Close() }()
+			synctest.Wait()
+
+			for range 3 { // which is said once
+				h.Fail(errFault)
+				h.Recover()
+			}
+			x.EqualError(<-closed, `threepio: serve "greenhouse/valve/set": fault`)
+			x.Empty(said.all())
+		})
+	})
+	t.Run("but not if it is only said once more that no request arrives", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			x := require.New(t)
+			var h driver.Handler
+			c, b := serving(t, faulty.Driver{OnHandle: func(next driver.Handler) driver.Handler {
+				h = next
+				return next
+			}})
+			threepio.Handle(b, setValve, func(ctx context.Context, req *valveRequest) (*valveResponse, error) {
+				time.Sleep(time.Minute)
+				return set(ctx, req)
+			})
+			open(t, b)
+			go func() { _, _ = c.Call(t.Context(), &valveRequest{30}) }()
+			synctest.Wait()
+			h.Fail(errFault)
+			closed := make(chan error, 1)
+			go func() { closed <- b.Close() }()
+			synctest.Wait()
+			h.Fail(errFault)
+			x.NoError(<-closed)
+		})
+	})
+	t.Run("even if none arrived before, for another reason", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var h driver.Handler
+			c, b := serving(t, faulty.Driver{OnHandle: func(next driver.Handler) driver.Handler {
+				h = next
+				return next
+			}})
+			threepio.Handle(b, setValve, func(ctx context.Context, req *valveRequest) (*valveResponse, error) {
+				time.Sleep(time.Minute)
+				return set(ctx, req)
+			})
+			open(t, b)
+			go func() { _, _ = c.Call(t.Context(), &valveRequest{30}) }()
+			synctest.Wait()
+			h.Fail(errors.New("the broker refuses it"))
+			closed := make(chan error, 1)
+			go func() { closed <- b.Close() }()
+			synctest.Wait()
+			h.Fail(errFault)
+			require.EqualError(t, <-closed, `threepio: serve "greenhouse/valve/set": fault`)
 		})
 	})
 	t.Run("the program hears of one that does not get out", func(t *testing.T) {
@@ -415,6 +565,80 @@ func TestHandle_Hooks(t *testing.T) {
 			x.NoError(err)
 			synctest.Wait()
 			x.Equal([]string{failing, again}, said.all())
+		})
+	})
+	t.Run("a response that cannot be sent is not mended by a refusal that can", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			x := require.New(t)
+			type share struct{ Of float64 }
+			of := threepio.Procedure[valveRequest, share]{Name: "share"}
+			var said log
+			a, b := newPair(t)
+			b.Hooks = said.trouble()
+			c := threepio.NewClient(a, of, time.Hour)
+			threepio.Handle(b, of, func(_ context.Context, req *valveRequest) (*share, error) {
+				if req.Percent < 0 {
+					return nil, errFault
+				}
+				return &share{1 / float64(req.Percent)}, nil // which JSON has no word for if it is 0
+			})
+			open(t, a, b)
+			for range 3 {
+				for _, percent := range []int{0, -1} {
+					_, err := c.Call(t.Context(), &valveRequest{percent})
+					x.ErrorIs(err, threepio.ErrRefused)
+					synctest.Wait()
+				}
+			}
+			const unsaid = `threepio: serve "share": answer: encode the response: json: unsupported value: +Inf`
+			x.Equal([]string{unsaid}, said.all())
+			_, err := c.Call(t.Context(), &valveRequest{50})
+			x.NoError(err)
+			synctest.Wait()
+			x.Equal([]string{unsaid, "share works again"}, said.all())
+		})
+	})
+	// asked returns what the program hears of a handler, and how the driver asks that
+	// something: it says then what became of the answer.
+	asked := func(t *testing.T) (*log, driver.Handler, func(sent func() error)) {
+		_, h, said := serving(t, set)
+		return said, h, func(sent func() error) {
+			req := driver.Encoded{Data: []byte(`{}`), Codec: driver.JSON}
+			go h.Handle(t.Context(), req, func(context.Context, any, error) error { return sent() })
+			synctest.Wait()
+		}
+	}
+	const unsaid = `threepio: serve "greenhouse/valve/set": answer: fault`
+	t.Run("one that is on its way says nothing of another that is lost meanwhile", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			said, _, ask := asked(t)
+			slow := make(chan error)
+			ask(func() error { return <-slow })
+			ask(func() error { return errFault })
+			slow <- nil
+			synctest.Wait()
+			require.Equal(t, []string{unsaid}, said.all())
+		})
+	})
+	t.Run("answers that are lost with a connection are no trouble once there is another", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			x := require.New(t)
+			said, h, ask := asked(t)
+			back := make(chan struct{})
+			for range 10 { // the driver says so of some at once, and of the others only then
+				ask(func() error { return errFault })
+				ask(func() error { <-back; return errFault })
+			}
+			x.Equal([]string{unsaid}, said.all())
+			h.Fail(errFault)
+			h.Recover()
+			x.Equal([]string{unsaid, again}, said.all())
+
+			close(back)
+			synctest.Wait()
+			heard := said.all()
+			x.Contains(heard[2:], unsaid)
+			x.Equal(again, heard[len(heard)-1])
 		})
 	})
 	t.Run("several at once say it once", func(t *testing.T) {

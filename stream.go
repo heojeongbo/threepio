@@ -27,7 +27,10 @@ func NewStream[T any](n *Node, t Topic[T], opts ...Option) *Stream[T] {
 // sent, so a reader that wants every one needs room for that many.
 //
 // On a retained topic it first queues the last message, of each topic if the
-// name is a pattern, which takes room for as many.
+// name is a pattern, which takes room for as many. They arrive once more after a lost
+// connection, since another may have been missed. One is not among them once the
+// transport has said that it was deleted, which it may not, as [State.Get] explains.
+// Whoever has subscribed before that is not told.
 //
 // It does not wait for the transport, which can take a moment to begin. What is
 // sent in that moment may not arrive, even if this program sends it.

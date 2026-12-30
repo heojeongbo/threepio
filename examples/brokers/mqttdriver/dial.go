@@ -37,6 +37,9 @@ func usable(u *url.URL) error {
 	switch strings.ToLower(u.Scheme) {
 	case "", "mqtt", "tcp", "mqtts", "mqtt+ssl", "ssl", "tls", "tcps":
 	case "ws", "wss":
+		if u.User != nil {
+			return errors.New("a websocket has no user in its address")
+		}
 		if u.Host == "" {
 			return errors.New("there is no host in it")
 		}

@@ -17,6 +17,7 @@ func TestUnder(t *testing.T) {
 		{"/house/3", "/greenhouse/temperature", "/house/3/greenhouse/temperature"},
 		{"", "greenhouse/temperature", "greenhouse/temperature"},
 		{"", "/greenhouse/temperature", "/greenhouse/temperature"},
+		{"house/3", "", ""}, // which Open refuses
 	} {
 		t.Run(c.name+" under "+c.prefix, func(t *testing.T) {
 			x := require.New(t)

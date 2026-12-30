@@ -12,6 +12,7 @@ import (
 	"github.com/heojeongbo/threepio"
 	"github.com/heojeongbo/threepio/driver"
 	"github.com/heojeongbo/threepio/internal/faulty"
+	"github.com/heojeongbo/threepio/memory"
 )
 
 func TestState_Get(t *testing.T) {
@@ -70,6 +71,40 @@ func TestState_Get(t *testing.T) {
 			x.Equal(&position{Open: true}, v)
 		})
 	})
+	t.Run("a last message that was deleted on the transport is not its state any more", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			x := require.New(t)
+			net := memory.NewNetwork(driver.JSON)
+			a, b := newNode(t, net.Driver()), newNode(t, net.Driver())
+			p := threepio.NewPublisher(a, door)
+			s := threepio.NewState(b, door, threepio.NeverStale)
+			open(t, a, b)
+			send(t, p, position{Open: true})
+			before, ok := s.Last()
+			x.True(ok)
+
+			net.Delete(door.Name)
+			_, ok = s.Get()
+			x.False(ok)
+			_, ok = s.Last()
+			x.False(ok)
+			x.NoError(s.Err(), "which is not an error")
+
+			next := make(chan threepio.Message[position])
+			go func() {
+				m, _ := s.Wait(t.Context(), time.Time{})
+				next <- m
+			}()
+			synctest.Wait() // it waits: there is none to take
+			send(t, p, position{Open: false})
+			m := <-next
+			x.Equal(&position{Open: false}, m.Value)
+			x.True(m.At.After(before.At), "whoever has read the one before can tell, although no time has passed")
+			v, ok := s.Get()
+			x.True(ok)
+			x.Equal(&position{Open: false}, v)
+		})
+	})
 	t.Run("what arrived before the topic could not be received is not its state", func(t *testing.T) {
 		x := require.New(t)
 		n := newFaulty(t, faulty.Driver{OnReceive: func(driver.Receive) driver.Receive {
@@ -86,6 +121,28 @@ func TestState_Get(t *testing.T) {
 		x.NoError(n.Close())
 		_, ok = s.Last()
 		x.False(ok)
+	})
+	t.Run("a message has arrived when it did, and not once the program has heard of it", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			x := require.New(t)
+			var sink driver.Sink
+			n := newFaulty(t, faulty.Driver{OnReceive: func(next driver.Receive) driver.Receive {
+				return func(s driver.Sink) (func() error, error) {
+					sink = s
+					return next(s)
+				}
+			}})
+			n.Hooks.Recovered = func(threepio.Endpoint) { time.Sleep(time.Second) }
+			s := threepio.NewState(n, temperature, time.Minute)
+			open(t, n)
+
+			sink.Fail(errFault)
+			came := time.Now()
+			sink.Deliver(driver.Encoded{Topic: temperature.Name, Data: []byte(`{}`), Codec: driver.JSON})
+			m, ok := s.Last()
+			x.True(ok)
+			x.Equal(came, m.At)
+		})
 	})
 	t.Run("a node that is closed has no idea", func(t *testing.T) {
 		x := require.New(t)
@@ -182,7 +239,11 @@ func TestState_Wait(t *testing.T) {
 }
 
 func TestState_Subscribe(t *testing.T) {
-	t.Run("a reader woken by a message finds nothing older", func(t *testing.T) {
+	// If a message were handed over first, the older one would be there for some
+	// nanoseconds more. It takes a reader that does not sleep, and a good many
+	// messages, to see that.
+	t.Run("whoever has received a message finds nothing older", func(t *testing.T) {
+		const last = 20_000
 		x := require.New(t)
 		a, b := newPair(t)
 		p := threepio.NewPublisher(a, temperature)
@@ -191,17 +252,20 @@ func TestState_Subscribe(t *testing.T) {
 		sub, err := s.Subscribe(1)
 		x.NoError(err)
 		go func() {
-			for i := range 100 {
+			for i := range last + 1 {
 				_ = p.Send(t.Context(), &reading{i})
 			}
 		}()
 
-		for m := range sub.C {
-			v, ok := s.Get()
-			x.True(ok)
-			x.GreaterOrEqual(v.Celsius, m.Value.Celsius)
-			if m.Value.Celsius == 99 {
-				break
+		for got := -1; got < last; {
+			select {
+			case m := <-sub.C:
+				got = m.Value.Celsius
+			default:
+				continue
+			}
+			if v, ok := s.Get(); !ok || v.Celsius < got {
+				t.Fatalf("it has received %d, and finds %v", got, v)
 			}
 		}
 	})

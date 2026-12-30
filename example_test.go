@@ -298,7 +298,7 @@ func ExampleMux() {
 	other := newHouse(newer.Driver())
 	defer other.Close()
 
-	moved := func(ep threepio.Endpoint) bool { return ep.Name == greenhouse.SetValve.Name }
+	moved := func(ep threepio.Endpoint) bool { return driver.Match(greenhouse.SetValve.Name, ep.Name) }
 	n := threepio.New(threepio.Mux(older.Driver(), threepio.Route{Match: moved, Driver: newer.Driver()}))
 	defer n.Close()
 	valve := threepio.NewClient(n, greenhouse.SetValve, 3*time.Second)

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/heojeongbo/threepio/driver"
+	"github.com/heojeongbo/threepio/internal/leaving"
 )
 
 var errTimeout = errors.New("a call needs a timeout")
@@ -43,7 +44,8 @@ func NewClient[Req, Res any](n *Node, p Procedure[Req, Res], timeout time.Durati
 //
 // What an error says about the request decides what may be done next:
 //
-//   - [ErrNotSent]: nobody got it, and nobody will. Calling again is safe.
+//   - [ErrNotSent]: nobody got it, and nobody will. Calling again is safe. It is [ErrUnserved]
+//     as well if that is because nobody serves the procedure.
 //   - [ErrNoAnswer]: it was sent, and nobody knows whether it was acted on. The
 //     error also wraps why the wait ended, such as [context.DeadlineExceeded] or the
 //     cause of ctx. If that is the error of another request, it still is this one
@@ -54,7 +56,7 @@ func NewClient[Req, Res any](n *Node, p Procedure[Req, Res], timeout time.Durati
 //
 // It is never two of these, whatever else is in it.
 //
-// Nothing is ever sent twice on the program's behalf, nor kept until there is
+// No request is ever sent twice on the program's behalf, nor kept until there is
 // somebody to take it.
 func (c *Client[Req, Res]) Call(ctx context.Context, req *Req) (*Res, error) {
 	if err := c.enter(ctx, req == nil); err != nil {
@@ -75,6 +77,19 @@ func (c *Client[Req, Res]) Call(ctx context.Context, req *Req) (*Res, error) {
 		return nil, c.wrap(outcome{fmt.Errorf("decode the answer: %w", err), nil})
 	}
 	return res, nil
+}
+
+// CallThrough is [Client.Call] for a request that cannot be taken back once it has left, such as one that
+// has a machine begin something. If ctx ends before that, nothing leaves, and the error is [ErrNotSent].
+// If it ends later, CallThrough goes on waiting and returns what became of the request. Then only the
+// answer ends that, or the client's timeout, or the node as it closes.
+//
+// It takes a driver that says when a request leaves, with [driver.Leaving]. With any other it does what
+// Call does.
+func (c *Client[Req, Res]) CallThrough(ctx context.Context, req *Req) (*Res, error) {
+	ctx, release := leaving.Until(ctx)
+	defer release()
+	return c.Call(ctx, req)
 }
 
 // became returns the error of a request as the one thing it says of that. A driver that

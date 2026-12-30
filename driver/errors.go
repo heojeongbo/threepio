@@ -14,9 +14,18 @@ var (
 	// that is told it was not sent is entitled to send it again.
 	ErrNotSent = errors.New("not sent")
 
+	// ErrUnserved is why a request was not sent if nobody serves the procedure. Report it with [NotSent], and
+	// nothing else that keeps a request from leaving, because a program can take it that the other side has
+	// no such procedure. A transport that does not know has nothing to report: nobody answers then.
+	ErrUnserved = errors.New("nobody serves it")
+
 	// ErrRefused says that the other side answered a request with an error. It may
 	// have done some of what it was asked for, or all of it.
 	ErrRefused = errors.New("refused")
+
+	// ErrDeleted is what decoding a [Deleted] comes to: a retained topic has no last message any more.
+	// A program whose messages have a way of their own to say so can return it from its decoder.
+	ErrDeleted = errors.New("deleted")
 )
 
 // NotSent returns [ErrNotSent] with the reason for it. It matches whatever why does,

@@ -11,6 +11,11 @@ var (
 	// so that sending it again repeats nothing.
 	ErrNotSent = driver.ErrNotSent
 
+	// ErrUnserved is why a request was not sent if nobody serves the procedure, so it is
+	// [ErrNotSent] as well. Whoever does may only have yet to come. Not every transport can tell
+	// a caller. On the others nobody answers, which is [ErrNoAnswer].
+	ErrUnserved = driver.ErrUnserved
+
 	// ErrNoAnswer says that a request was sent and no answer came in time. The
 	// other side may have acted on it, so sending it again is only safe if doing
 	// it twice is. A layer that does not wait as long as the program would returns it
@@ -28,7 +33,7 @@ var (
 	ErrNotOpen = errors.New("the node is not open")
 
 	// ErrOpened is why nothing can be declared, and why a node cannot be opened
-	// again, once [Node.Open] has been called.
+	// again, from [Node.Open] until [Node.Close].
 	ErrOpened = errors.New("the node has already been opened")
 
 	// ErrClosed is why nothing can be used after [Node.Close].

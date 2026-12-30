@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,11 +27,12 @@ type conn struct {
 	codec driver.Codec
 	opts  []nats.Option
 
-	inbox   *inbox   // nil if the program calls nothing
-	program listener // whose handler is told what goes wrong, and can take its time with that
+	inbox *inbox // nil if the program calls nothing
+	lost  error  // what was sent and may not have arrived, once run has ended
 
 	// These are set by Open, which has nats.go look at opts.
 	options  nats.Options
+	quiet    bool          // no handler of the program is to hear of a connection that it closes itself
 	patience time.Duration // of each link, as taking is
 	taking   time.Duration
 	dial     func(ctx context.Context, network, address string) (net.Conn, error)
@@ -38,15 +40,17 @@ type conn struct {
 
 	// working are the goroutines of the driver: one that keeps it connected, one that asks the server
 	// whom it knows of, and one for whoever is being told something, for each request and for each
-	// write. A connection counts as one until nats.go has nothing more to tell of it.
-	working sync.WaitGroup
-	writing chan struct{} // taken to send, which whoever waits for it can give up
+	// write.
+	working  sync.WaitGroup
+	handling sync.WaitGroup // those of them that are for a request
+	writing  chan struct{}  // taken to send, which whoever waits for it can give up
 
 	// mu guards the rest, and what each listener is to be told. It is held neither while one is told
 	// that nor while nats.go is asked for something.
 	mu        sync.Mutex
+	notices   []notice // what waits to be told to the handlers of the program
+	reporting bool     // there is a goroutine that does that
 	closing   bool
-	closed    bool               // and so nobody handles requests any more
 	listeners map[*listener]bool // those that there are
 	link      *link              // nil while there is no connection
 	why       error              // there is none
@@ -77,7 +81,7 @@ func New(url string, c driver.Codec, opts ...nats.Option) driver.Driver {
 	return &conn{
 		url:       url,
 		codec:     c,
-		opts:      opts,
+		opts:      slices.Clone(opts), // since the program may go on to use the same slice for another
 		writing:   make(chan struct{}, 1),
 		listeners: map[*listener]bool{},
 		changing:  make(chan struct{}, 1),
@@ -112,16 +116,15 @@ func (c *conn) Open(ctx context.Context) error {
 }
 
 // Close implements [driver.Driver]. It waits until the server has read what was sent, but for no longer
-// than underway.
+// than underway, and returns an error if it may not have.
 func (c *conn) Close() error {
 	if c.cancel == nil {
 		return nil // it has not been opened
 	}
-	c.cancel()
 	c.mu.Lock()
-	c.closing = true
-	c.program.skip()
+	c.closing, c.notices = true, nil
 	c.mu.Unlock()
+	c.cancel()
 	late := time.AfterFunc(underway, func() {
 		c.mu.Lock()
 		defer c.mu.Unlock()
@@ -131,7 +134,7 @@ func (c *conn) Close() error {
 	})
 	defer late.Stop()
 	c.working.Wait()
-	return nil
+	return c.lost
 }
 
 // NATS has one kind of name for everything. So the driver has requests travel on subjects
@@ -224,8 +227,14 @@ func (c *conn) publish(ctx context.Context, m *nats.Msg) error {
 	written := make(chan error, 1)
 	c.working.Go(func() {
 		defer func() { <-c.writing }()
-		if decided.CompareAndSwap(false, true) {
-			written <- k.nc.PublishMsg(m)
+		if err := driver.Leaving(ctx); err != nil {
+			written <- driver.NotSent(err)
+		} else if decided.CompareAndSwap(false, true) {
+			err := k.nc.PublishMsg(m)
+			if err == nil && m.Reply == "" { // or it is a request, and whoever has sent it waits for the answer
+				k.sent.Store(true)
+			}
+			written <- err
 		}
 	})
 	select {
@@ -309,8 +318,8 @@ func (c *conn) DeclareSubscriber(ep driver.Endpoint, _ driver.Reading) (driver.R
 		r := &reader{sink: s}
 		l := &listener{subject: subject, interested: r}
 		l.receive = func(k *link, m *nats.Msg) {
-			if reserved(m.Subject) {
-				return // which a pattern can match as well
+			if reserved(m.Subject) || strings.Contains(m.Subject, "/") {
+				return // which a pattern can match as well, or which would pass for the name of another topic
 			}
 			r.do(func(s driver.Sink) {
 				if c.hears(k, l) { // or it would seem to work once it has been said to fail
@@ -370,7 +379,7 @@ func (c *conn) DeclareCaller(ep driver.Endpoint) (driver.Call, error) {
 		case m := <-answer:
 			switch {
 			case len(m.Data) == 0 && m.Header.Get("Status") == "503": // which is what the server says
-				return nil, driver.NotSent(nats.ErrNoResponders)
+				return nil, driver.NotSent(driver.ErrUnserved)
 			case m.Header.Get(outcome) == refused:
 				return nil, fmt.Errorf("%w: %s", driver.ErrRefused, m.Data)
 			}
@@ -385,21 +394,28 @@ func (c *conn) DeclareServer(ep driver.Endpoint, h driver.Handler) error {
 	if err != nil {
 		return err
 	}
-	receive := func(_ *link, m *nats.Msg) { c.handle(h, m) }
-	c.listeners[&listener{subject: requests + subject, queue: "servers", receive: receive, interested: h}] = true
+	l := &listener{subject: requests + subject, queue: "servers", interested: h}
+	l.receive = func(k *link, m *nats.Msg) { c.handle(k, l, h, m) }
+	c.listeners[l] = true
 	return nil
 }
 
-// handle has a request handled on a goroutine of its own, which Close waits for.
-func (c *conn) handle(h driver.Handler, m *nats.Msg) {
+// handle has a request to l handled on a goroutine of its own, which Close waits for.
+func (c *conn) handle(k *link, l *listener, h driver.Handler, m *nats.Msg) {
 	if m.Reply == "" {
 		return // whoever has sent it does not ask for an answer
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if !c.closed { // nats.go does not wait for this: a request may still arrive
-		c.working.Go(func() { h.Handle(context.Background(), c.message(m), c.answer(m)) })
+	if c.link != k { // nats.go may still have one once k is over, and after Close
+		return
 	}
+	c.handling.Add(1)
+	c.working.Go(func() {
+		defer c.handling.Done()
+		h.Handle(context.Background(), c.message(m), c.answer(m))
+		c.again(k, l)
+	})
 }
 
 func (c *conn) answer(req *nats.Msg) driver.Answer {

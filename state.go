@@ -58,9 +58,18 @@ func NewState[T any](n *Node, t Topic[T], staleAfter time.Duration, opts ...Opti
 }
 
 // Get returns the newest message if it is current. ok is false if it has gone
-// stale, if none has arrived yet, and if the topic cannot be used, which Err
-// tells apart. Do not change the message: everybody who reads the topic shares
-// it.
+// stale, if none has arrived yet, if the node is not open, and if the topic cannot be
+// used, of which Err says why. Do not change the message: everybody who reads the topic
+// shares it.
+//
+// One that cannot be decoded, which [Hooks.Failing] is told, takes the place of none. And
+// time counts only while the machine runs: once one has been asleep, what is there may be as
+// much older.
+//
+// On a retained topic ok is also false once the transport says that the last
+// message was deleted. It may never say so of one that was deleted while there was no
+// connection, or that has expired. Get goes on returning that one, even once there
+// is a connection again.
 func (s *State[T]) Get() (v *T, ok bool) {
 	m, ok := s.Last()
 	if !ok || time.Since(m.At) > s.staleAfter {
@@ -70,7 +79,7 @@ func (s *State[T]) Get() (v *T, ok bool) {
 }
 
 // Last returns the newest message however old it is, for a reader with an idea
-// of its own of what is too old. ok is false if none has arrived.
+// of its own of what is too old. ok is false if there is none: see [State.Get].
 func (s *State[T]) Last() (m Message[T], ok bool) {
 	if newest := s.f.newest.Load(); newest != nil {
 		return *newest, true
@@ -79,8 +88,8 @@ func (s *State[T]) Last() (m Message[T], ok bool) {
 }
 
 // Wait returns the newest message as soon as there is one that arrived after
-// the given time. A zero time takes the one that is there, or waits for the
-// first. It fails when ctx or the node ends first, and if the topic cannot be
+// the given time. A zero time takes the one that is there, however old it is, or waits
+// for the first. It fails when ctx or the node ends first, and if the topic cannot be
 // used, which before [Node.Open] none can.
 //
 // It is for reading back what was just changed, where the message that is there
@@ -90,8 +99,10 @@ func (s *State[T]) Last() (m Message[T], ok bool) {
 //	... change the mode
 //	m, err := mode.Wait(ctx, seen.At)
 //
-// On a topic published periodically, a message can arrive after the change and
-// still have been sent before it. Wait again until the change shows.
+// Take the time from the message, as here, rather than from the clock: another may arrive
+// within the same step of that. On a topic published periodically, a message can arrive
+// after the change and still have been sent before it. So can the last one of a retained
+// topic, which arrives once more after a lost connection. Wait again until the change shows.
 func (s *State[T]) Wait(ctx context.Context, after time.Time) (Message[T], error) {
 	if err := s.Err(); err != nil {
 		return Message[T]{}, err

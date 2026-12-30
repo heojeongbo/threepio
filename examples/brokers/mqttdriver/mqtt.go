@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -36,11 +37,12 @@ type mqtt struct {
 	conn   *autopaho.ConnectionManager
 	cancel context.CancelFunc // ends run, which ends conn
 	tried  func()             // says that the first attempt to connect came to something
+	lost   error              // what was sent and may not have arrived, once run has ended
 
 	// working are the goroutines of the driver: one that tells the broker who has come or gone, one
 	// that gives it what is kept, and one for whoever is being told something, for each request and
-	// for each write.
-	working sync.WaitGroup
+	// for each write. handling are those for the requests.
+	working, handling sync.WaitGroup
 
 	// These grow only before Open.
 	subs   []*subscription
@@ -48,14 +50,18 @@ type mqtt struct {
 	inbox  *inbox            // nil if the program calls nothing
 
 	// writing is taken by whoever writes something, which whoever waits for it can give up. It guards
-	// kept, the last message of each retained topic.
+	// kept, the last message of each retained topic, and how many were sent to them.
 	writing chan struct{}
 	kept    map[string]*retained
+	many    int
 
 	// mu guards the rest, and what there is to tell whom. It is held neither while somebody is told
 	// that, who may be busy for long, nor while something is written.
 	mu       sync.Mutex
 	link     *link                   // nil while there is no connection
+	made     *link                   // the last one, whether the two have come to be connected or not
+	closing  bool                    // Close has been called
+	last     *link                   // that there was then, or nil
 	down     error                   // why there is none
 	blamed   bool                    // the broker has ended the last one for something that it was sent
 	takes    *paho.ConnackProperties // what the broker takes, once it has said so
@@ -66,10 +72,20 @@ type mqtt struct {
 	owes     bool // it may hold back the last message of a topic that it was asked for
 }
 
-// retained is the last message of a retained topic.
+// retained is the last message of a retained topic, or nil if the broker does not take that.
 type retained struct {
 	*paho.Publish
-	on *link // that has brought it to the broker
+	on     *link // that has brought it to the broker, if one has
+	number int   // is higher if it was sent later
+}
+
+// bring has k bring it to the broker. Whoever calls it has the turn.
+func (r *retained) bring(k *link, packet []byte) error {
+	_, err := k.Write(packet)
+	if err == nil {
+		r.on, k.sent = k, true
+	}
+	return err
 }
 
 var (
@@ -84,14 +100,27 @@ var (
 // as c encodes them.
 //
 // The session, the callbacks for messages and connections and the PingHandler are for the driver to
-// set, and nobody calls a PublishHook. A connection is given up once nothing has moved on it for one
-// and a half times KeepAlive, which is 5 seconds if cfg does not say, and up to 5 seconds later if it
-// took long for something to leave just before.
+// set, and nobody calls a PublishHook. An attempt to connect has 10 seconds if cfg does not say, of which
+// Open waits for no more than 2.
+//
+// A connection is given up once nothing has come in on it for one and a half times KeepAlive, which is
+// 5 seconds if cfg does not say, and up to 5 seconds later if it took long for something to leave just
+// before. So it is once it has taken as long as that for 64 KB to leave, whatever comes in. Some brokers
+// give it up as well if a whole message takes longer than one and a half times KeepAlive, either way. So
+// have it be longer for large messages on a slow network.
 //
 // If the program makes its connections itself, with AttemptConnection, they are to keep little of
 // what is written before the network takes it. The driver has the system keep 128 KB of it. And
 // nobody may wait on one any more once it is closed, as [net.Conn] says.
 func New(cfg autopaho.ClientConfig, c driver.Codec) driver.Driver {
+	// Since the program may go on to change what is its own, such as for another driver.
+	cfg.ServerUrls, cfg.BrokerUrls = copied(cfg.ServerUrls), copied(cfg.BrokerUrls)
+	cfg.ConnectPassword = bytes.Clone(cfg.ConnectPassword)
+	if cfg.WillMessage != nil {
+		will := *cfg.WillMessage
+		will.Payload = bytes.Clone(will.Payload)
+		cfg.WillMessage = &will
+	}
 	return &mqtt{
 		cfg:      cfg,
 		codec:    c,
@@ -102,6 +131,16 @@ func New(cfg autopaho.ClientConfig, c driver.Codec) driver.Driver {
 		changing: make(chan struct{}, 1),
 		asked:    map[int]*subscription{},
 	}
+}
+
+// copied returns the same addresses.
+func copied(urls []*url.URL) []*url.URL {
+	urls = slices.Clone(urls)
+	for i, u := range urls {
+		u := *u
+		urls[i] = &u
+	}
+	return urls
 }
 
 // subscription is something the broker is asked for, and who hears what it sends.
@@ -118,8 +157,8 @@ type subscription struct {
 	// confirmed says that the broker sends for it, as it has said itself.
 	confirmed bool
 
-	// last has the last message of each topic, by its name, if they are retained. It is for
-	// a reader who joins others: the broker sends it only when it is asked.
+	// last has the last message of each topic, by its name, if they are retained and it was not
+	// deleted. It is for a reader who joins others: the broker sends it only when it is asked.
 	last map[string]driver.Message
 }
 
@@ -140,6 +179,10 @@ func (d *mqtt) subscribe(l listener, wanted bool, options packets.SubOptions) *s
 func (d *mqtt) received(p paho.PublishReceived) (bool, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.inbox != nil && p.Packet.Topic == d.inbox.name {
+		d.inbox.receive(p.Packet) // even if a broker says that it is for a pattern that matches as well
+		return true, nil
+	}
 	if id := p.Packet.Properties.SubscriptionIdentifier; id != nil {
 		if s := d.asked[*id]; s != nil {
 			s.receive(p.Packet)
@@ -242,6 +285,7 @@ func (d *mqtt) publish(ctx context.Context, m *paho.Publish) error {
 		return driver.NotSent(ctx.Err())
 	}
 	var decided atomic.Bool // whether it is written, by whoever comes first
+	var settled atomic.Bool // and what comes of it then
 	written := make(chan error, 1)
 	d.working.Go(func() {
 		defer func() { <-d.writing }()
@@ -249,10 +293,13 @@ func (d *mqtt) publish(ctx context.Context, m *paho.Publish) error {
 		if k != nil || m.Retain {
 			why = d.refusal(m, len(packet))
 		}
+		if why == nil {
+			why = driver.Leaving(ctx)
+		}
 		if why != nil {
 			written <- driver.NotSent(why)
-		} else if ctx.Err() == nil && decided.CompareAndSwap(false, true) {
-			written <- d.write(k, m, packet)
+		} else if decided.CompareAndSwap(false, true) {
+			written <- d.write(k, m, packet, func() bool { return settled.CompareAndSwap(false, true) })
 		}
 	})
 	select {
@@ -262,25 +309,34 @@ func (d *mqtt) publish(ctx context.Context, m *paho.Publish) error {
 		if decided.CompareAndSwap(false, true) {
 			return driver.NotSent(ctx.Err())
 		}
-		return ctx.Err()
+		if settled.CompareAndSwap(false, true) {
+			return ctx.Err()
+		}
+		return <-written
 	}
 }
 
-// write has k bring the broker the packet of m. Whoever calls it has the turn.
-func (d *mqtt) write(k *link, m *paho.Publish, packet []byte) error {
+// write has k bring the broker the packet of m. If it cannot, a retained message is kept for the next connection,
+// but only if somebody still waits for it. Whoever calls it has the turn.
+func (d *mqtt) write(k *link, m *paho.Publish, packet []byte, awaited func() bool) error {
 	if m.Retain {
-		d.kept[m.Topic] = &retained{m, k}
-		if k != nil {
-			_, _ = k.Write(packet)
+		d.many++
+		last := &retained{Publish: m, number: d.many}
+		if k == nil || last.bring(k, packet) == nil || awaited() {
+			d.kept[m.Topic] = last
 		}
-		return nil // if it is lost with the connection, the next one begins with it
+		return nil
 	}
 	n, err := k.Write(packet)
 	if n < len(packet) {
 		return driver.NotSent(k.lost()) // since a broker can make nothing of a part
 	}
+	k.sent = k.sent || !asks(m)
 	return err
 }
+
+// asks reports whether m is a request. Whoever has sent one waits for the answer, or does not care any more.
+func asks(m *paho.Publish) bool { return m.Properties != nil && m.Properties.ResponseTopic != "" }
 
 // encode returns the bytes of a packet, which are a few more than size.
 func encode(p io.WriterTo, size int) ([]byte, error) {
@@ -295,7 +351,7 @@ func (d *mqtt) refusal(m *paho.Publish, size int) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	switch {
-	case m.Properties != nil && m.Properties.ResponseTopic != "" && !d.inbox.open:
+	case asks(m) && !d.inbox.open:
 		return errors.New("no answer could arrive")
 	case m.Retain && len(m.Payload) == 0:
 		return errors.New("MQTT keeps no message of no bytes: that is how it is told to forget the last one")
@@ -331,20 +387,23 @@ func (t *topic) receive(m *paho.Publish) {
 	if reserved(m.Topic) || !driver.Match(t.name, m.Topic) {
 		return // to MQTT, # is requests and answers as well, and a/# is also a
 	}
-	if t.last != nil && len(m.Payload) == 0 {
-		delete(t.last, m.Topic)
-		return // since that is how MQTT says that the last one is to be forgotten
-	}
 	msg := t.d.message(m)
+	gone := t.last != nil && m.Retain && len(m.Payload) == 0
+	if gone { // since that is how MQTT says that the last one is to be forgotten
+		msg = driver.Deleted{Topic: m.Topic}
+	}
 	size := len(m.Topic) + cap(m.Payload) + 100 // about
 	for r := range t.readers {
 		if r.size > 0 && r.size+size > backlog {
 			r.forget() // to go on with what is new
 			t.catchUp(r)
 		}
-		r.put(news{tell: func() { r.do(func(s driver.Sink) { s.Deliver(msg) }) }, size: size})
+		r.put(r.message(msg, size))
 	}
-	if t.last != nil {
+	switch {
+	case gone:
+		delete(t.last, m.Topic)
+	case t.last != nil:
 		t.last[m.Topic] = msg
 	}
 }
@@ -362,7 +421,7 @@ func (t *topic) leave(r *reader) {
 // catchUp has r hear the last messages, if they are retained.
 func (t *topic) catchUp(r *reader) {
 	for _, msg := range t.last {
-		r.put(news{tell: func() { r.do(func(s driver.Sink) { s.Deliver(msg) }) }})
+		r.put(r.message(msg, 0))
 	}
 }
 
@@ -387,6 +446,11 @@ type reader struct {
 	sink    driver.Sink // nil once it has stopped, so that nothing holds on to it
 }
 
+// message returns the news that there is one, which takes size bytes unless it is kept anyway.
+func (r *reader) message(msg driver.Message, size int) news {
+	return news{tell: func() { r.do(func(s driver.Sink) { s.Deliver(msg) }) }, message: msg, size: size}
+}
+
 func (r *reader) do(f func(s driver.Sink)) {
 	r.telling.Lock()
 	defer r.telling.Unlock()
@@ -396,7 +460,7 @@ func (r *reader) do(f func(s driver.Sink)) {
 }
 
 func (r *reader) Fail(err error) { r.instead(func() { r.do(func(s driver.Sink) { s.Fail(err) }) }) }
-func (r *reader) Recover()       { r.put(news{tell: func() { r.do(driver.Sink.Recover) }, stays: true}) }
+func (r *reader) Recover()       { r.put(news{tell: func() { r.do(driver.Sink.Recover) }}) }
 
 func (r *reader) stop() {
 	r.telling.Lock()
@@ -411,12 +475,22 @@ type mailbox struct {
 	waiting []news
 	size    int  // of all of it
 	busy    bool // there is a goroutine
+
+	// has are the topics of which they have been told a message, and not that it was deleted since. It is
+	// nil unless the topics are retained.
+	has map[string]struct{}
 }
 
 type news struct {
-	tell  func()
-	size  int  // in bytes, unless they are kept anyway
-	stays bool // it is no message, and there is always room for it
+	tell    func()
+	message driver.Message // or nil if it is about the connection, for which there is always room
+	size    int            // in bytes, unless they are kept anyway
+}
+
+// gone returns the topic whose last message was deleted, if that is what n says.
+func (n news) gone() (topic string, ok bool) {
+	deleted, ok := n.message.(driver.Deleted)
+	return deleted.Topic, ok
 }
 
 func (b *mailbox) put(n news) {
@@ -436,8 +510,9 @@ func (b *mailbox) put(n news) {
 // instead has somebody told next that something is wrong, whatever else there was to tell. If they
 // take longer than that lasts, they would hear more and more of what is over.
 func (b *mailbox) instead(tell func()) {
-	b.waiting, b.size = nil, 0
-	b.put(news{tell: tell, stays: true})
+	b.forget()
+	b.waiting = slices.DeleteFunc(b.waiting, func(n news) bool { return n.message == nil })
+	b.put(news{tell: tell})
 }
 
 // next takes out what comes next. It is called without mu.
@@ -452,12 +527,30 @@ func (b *mailbox) next() (tell func()) {
 	b.waiting[0] = news{} // or it would be kept for as long as others wait
 	b.waiting = b.waiting[1:]
 	b.size -= n.size
+	if topic, ok := n.gone(); ok {
+		delete(b.has, topic)
+	} else if b.has != nil && n.message != nil {
+		b.has[n.message.Name()] = struct{}{}
+	}
 	return n.tell
 }
 
-// forget drops the messages that wait.
+// forget drops the messages that wait. But whoever has one that was deleted since still hears that, since
+// nothing else would say so.
 func (b *mailbox) forget() {
-	b.waiting, b.size = slices.DeleteFunc(b.waiting, func(n news) bool { return !n.stays }), 0
+	told := map[string]bool{}
+	b.waiting = slices.DeleteFunc(b.waiting, func(n news) bool {
+		topic, ok := n.gone()
+		if _, has := b.has[topic]; ok && has && !told[topic] {
+			told[topic] = true
+			return false
+		}
+		return n.message != nil
+	})
+	for i := range b.waiting {
+		b.waiting[i].size = 0 // so there are no more of them than there are topics that they have
+	}
+	b.size = 0
 }
 
 // DeclareSubscriber implements [driver.Subscriber]. It has no use for r: a broker sends
@@ -473,6 +566,7 @@ func (d *mqtt) DeclareSubscriber(ep driver.Endpoint, _ driver.Reading) (driver.R
 		t.subscription = d.subscribe(t, false, packets.SubOptions{Topic: filter})
 		if ep.Retained {
 			t.last = map[string]driver.Message{}
+			t.options.RetainAsPublished = true // or nobody could tell an empty message from a deletion
 		} else {
 			t.options.RetainHandling = 2 // nothing old, even if somebody has it retained
 		}
@@ -483,6 +577,9 @@ func (d *mqtt) DeclareSubscriber(ep driver.Endpoint, _ driver.Reading) (driver.R
 	}
 	return func(s driver.Sink) (stop func() error, err error) {
 		r := &reader{mailbox: mailbox{d: d}, sink: s}
+		if ep.Retained {
+			r.has = map[string]struct{}{}
+		}
 		d.mu.Lock()
 		defer d.mu.Unlock()
 		switch {
@@ -561,17 +658,43 @@ func (d *mqtt) DeclareCaller(ep driver.Endpoint) (driver.Call, error) {
 type service struct {
 	mailbox
 	handler driver.Handler
+	deaf    error // why none arrives, or nil
 }
 
 func (s *service) receive(m *paho.Publish) {
 	if m.Properties.ResponseTopic == "" {
 		return // which is how MQTT tells a request from any other message
 	}
-	s.d.working.Go(func() { s.handler.Handle(context.Background(), s.d.message(m), s.d.answer(m)) })
+	if _, err := asFilter(m.Properties.ResponseTopic); err != nil {
+		return // since a broker may end the connection for the answer
+	}
+	s.d.handling.Add(1)
+	s.d.working.Go(func() {
+		defer s.d.handling.Done()
+		s.handler.Handle(context.Background(), s.d.message(m), s.d.answer(m))
+		s.again()
+	})
 }
 
-func (s *service) Fail(err error) { s.instead(func() { s.handler.Fail(err) }) }
-func (s *service) Recover()       { s.put(news{tell: s.handler.Recover, stays: true}) }
+func (s *service) Fail(err error) {
+	s.deaf = err
+	s.instead(func() { s.handler.Fail(err) })
+}
+
+func (s *service) Recover() {
+	s.deaf = nil
+	s.put(news{tell: s.handler.Recover})
+}
+
+// again has the handler told once more that no request arrives, if that is so. The one that has just been answered
+// may have come before that and begun after it was said, and then it has said that they do.
+func (s *service) again() {
+	s.d.mu.Lock()
+	defer s.d.mu.Unlock()
+	if s.deaf != nil {
+		s.Fail(s.deaf)
+	}
+}
 
 // DeclareServer implements [driver.Server].
 func (d *mqtt) DeclareServer(ep driver.Endpoint, h driver.Handler) error {
@@ -579,7 +702,7 @@ func (d *mqtt) DeclareServer(ep driver.Endpoint, h driver.Handler) error {
 	if err != nil {
 		return err
 	}
-	d.subscribe(&service{mailbox{d: d}, h}, true, packets.SubOptions{Topic: shared + name})
+	d.subscribe(&service{mailbox: mailbox{d: d}, handler: h}, true, packets.SubOptions{Topic: shared + name})
 	return nil
 }
 

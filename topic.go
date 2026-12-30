@@ -53,7 +53,7 @@ func (p Procedure[Req, Res]) Under(prefix string) Procedure[Req, Res] {
 }
 
 func join(prefix, name string) string {
-	if prefix == "" {
+	if prefix == "" || name == "" { // which stays without one, for Open to find
 		return name
 	}
 	return strings.TrimSuffix(prefix, "/") + "/" + strings.TrimPrefix(name, "/")
@@ -68,7 +68,7 @@ type Message[T any] struct {
 	// that matched.
 	Name string
 
-	// At is when it arrived, by this program's clock. It is later than that of
-	// every message that arrived before.
+	// At is when it arrived, by this program's clock. Of all that one [State] or [Stream]
+	// has received, it is later than that of every message that arrived before.
 	At time.Time
 }

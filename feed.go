@@ -1,6 +1,7 @@
 package threepio
 
 import (
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -31,12 +32,13 @@ type feed[T any] struct {
 	// delivery uses it, and what is done while there can be none.
 	garbled garbled
 
-	// newest is written under mu and read without it, so that reading the state
-	// of something waits for nobody.
+	// newest is what a State reads, whose topic has one name. It is written under mu and read
+	// without it, so that reading the state of something waits for nobody.
 	newest atomic.Pointer[Message[T]]
 
 	// mu guards what a delivery touches, and is held only as long as that takes.
 	mu    sync.Mutex
+	at    time.Time              // when the last message arrived, whatever has become of it
 	kept  map[string]*Message[T] // the newest under each name, if the topic is retained
 	next  chan struct{}          // closed by the next message, if anybody waits for it
 	subs  map[*Subscription[T]]struct{}
@@ -100,9 +102,13 @@ func (f *feed[T]) start() error {
 	if f.garbled == nil && driver.IsPattern(f.ep.Name) && f.n.Hooks.listen() {
 		f.garbled = garbled{}
 	}
+	defer func() {
+		if f.stop == nil { // it has failed, if only because a decoder panicked
+			f.forget() // since something may have arrived before that
+		}
+	}()
 	stop, err := f.receive(sink[T]{f})
 	if err != nil {
-		f.forget() // something may have arrived before it failed
 		return err
 	}
 	f.stop = stop
@@ -150,19 +156,21 @@ func (f *feed[T]) subscribe(buffer int) (*Subscription[T], error) {
 
 	f.mu.Lock()
 	f.subs[s] = struct{}{}
-	if m := f.newest.Load(); m != nil {
-		s.since = m.At
-	}
+	s.since = f.at
 	inOrder := func(a, b *Message[T]) int { return a.At.Compare(b.At) }
 	for _, m := range slices.SortedFunc(maps.Values(f.kept), inOrder) {
 		s.push(m)
 	}
 	f.mu.Unlock()
 
+	defer func() {
+		if f.stop == nil { // nobody will ever have s, to close it
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			f.end(s)
+		}
+	}()
 	if err := f.start(); err != nil {
-		f.mu.Lock()
-		defer f.mu.Unlock()
-		f.end(s)
 		return nil, f.wrap(err)
 	}
 	return s, nil
@@ -216,9 +224,13 @@ type sink[T any] struct{ f *feed[T] }
 // it, and hands the value over without waiting for anybody who reads it.
 func (s sink[T]) Deliver(m driver.Message) {
 	f := s.f
+	msg := &Message[T]{Value: new(T), Name: m.Name(), At: time.Now()} // before the hook, which takes its time
 	f.works(&f.lost, f.lost.Load())
-	msg := &Message[T]{Value: new(T), Name: m.Name(), At: time.Now()}
 	err := m.Decode(msg.Value)
+	if f.ep.Retained && errors.Is(err, driver.ErrDeleted) {
+		f.deleted(msg.Name)
+		return
+	}
 	f.decoded(msg.Name, err)
 	if err != nil {
 		return
@@ -228,9 +240,10 @@ func (s sink[T]) Deliver(m driver.Message) {
 	defer f.mu.Unlock()
 	// Two messages can arrive within one step of the clock, and State.Wait tells
 	// messages apart by when they arrived.
-	if last := f.newest.Load(); last != nil && !msg.At.After(last.At) {
-		msg.At = last.At.Add(1)
+	if !msg.At.After(f.at) {
+		msg.At = f.at.Add(1)
 	}
+	f.at = msg.At
 	f.newest.Store(msg)
 	if f.ep.Retained {
 		f.kept[msg.Name] = msg
@@ -242,6 +255,17 @@ func (s sink[T]) Deliver(m driver.Message) {
 	if len(f.subs) > 0 {
 		f.pacer.take(msg)
 	}
+}
+
+// deleted has nobody get the last message of topic any more, which is gone. Whoever has it already
+// is not told, since there is no message that says so.
+func (f *feed[T]) deleted(topic string) {
+	f.decoded(topic, nil) // and if that one could not be decoded, nothing is wrong any more
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.newest.Store(nil)
+	delete(f.kept, topic)
+	f.pacer.drop(topic)
 }
 
 // decoded has the hooks hear what decoding a message on topic has come to, if that is

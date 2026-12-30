@@ -12,7 +12,8 @@ func IsPattern(name string) bool {
 // In a pattern, a part between slashes written {word} stands for any one part,
 // and {word...} as the last part for one or more: "room/{id}/light" matches
 // "room/3/light", and "room/{rest...}" matches that and "room/3". The words
-// are for the reader. A name with no such part matches itself only.
+// are for the reader. No word stands for a part that is empty, so none matches the
+// beginning of "/room". A name with no such part matches itself only.
 func Match(pattern, name string) bool {
 	for {
 		want, wantRest, wantMore := strings.Cut(pattern, "/")

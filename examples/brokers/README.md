@@ -49,8 +49,8 @@ they stay, and `docker rm -f $(docker ps -aq --filter label=threepio)` removes t
 | `Retained` | a retained message, which the driver sends again on every connection | refused |
 | The procedure `house/valve` | the topic `requests/house/valve`, read by a shared subscription. A request has a response topic, which begins with `answers/`, and correlation data | the subject `requests.house.valve`, read by a queue group. A request has a reply subject, which begins with `_INBOX` |
 | An error of the handler | an answer that has it as text, with the user property `outcome: refused` | an answer that has it as text, with the header `Outcome: refused` |
-| A procedure nobody serves | `ErrNoAnswer`, once the caller gives up | `ErrNotSent`, at once, unless [somebody reads the subject](#limits) that the request goes to |
-| Names that are refused | with a `+`, a `#`, a control character or a code point that is no character, not in UTF-8, beginning with `$`, or of more than 65,511 bytes or 190 parts | with a `.`, a `*`, a `>` or a space, with an empty part, beginning with `$`, or of more than 3,500 bytes |
+| A procedure nobody serves | `ErrNoAnswer`, once the caller gives up | `ErrUnserved`, at once, unless [somebody reads the subject](#limits) that the request goes to |
+| Names that are refused | with a `+`, a `#`, a control character or a code point that is no character, not in UTF-8, beginning with `$`, or of more than 65,511 bytes or 190 parts | with a `.`, a `*`, a `>` or white space, with an empty part, beginning with `$`, or of more than 3,500 bytes |
 | and for a topic | beginning with `requests/` or `answers/` | beginning with `requests/` or `_INBOX` |
 
 ## What it took
@@ -93,7 +93,8 @@ itself:
   hear of the past, and ever later.
 - **It ends the connection while something comes in.** The system then throws away what it has
   yet to send, and that can be the last message. So the driver first has the broker answer once
-  more: over MQTT that it sends nothing any more, and over NATS a flush.
+  more: over MQTT that it sends nothing any more, and over NATS a flush. If no answer comes, `Close`
+  says that something may be lost.
 - **The system goes on with a connection that is over.** It tries for a minute or more to send what
   was written on it. If the network is back by then, a server that still takes the connection for
   alive gets that after what was sent on the next one. So after 20 seconds without a network, 50 of
@@ -106,15 +107,21 @@ itself:
   message of a retained topic, the next connection begins with the same again: one of 1.9 MB never
   got through a network of 100 KB a second, in 15 connections and 80 seconds. So the driver takes
   whatever comes in for an answer, even a part of a message. It writes in pieces, and if the
-  network holds one up, it waits as much longer for the answer. And it has the system keep only
-  128 KB of what is written, since nobody is told how long that takes. If the program itself has
-  stood still, as on a virtual machine that was paused, nobody has asked the broker for all that
-  time. So before the driver gives up a connection, the program has half a second to ask, and to
-  read what has come meanwhile. The driver has clocks of its own for all this: a connection that a
-  program makes, such as one by way of SSH, need not know of deadlines. But whoever reads or
-  writes on it must not wait any more once it is closed, as `net.Conn` says. On the one that an
-  `ssh.Client` returns they do for as long as the network stands still, and then the driver does as
-  well. So have its `Close` close the client too.
+  network holds one up, it waits as much longer for the answer. But what comes in says nothing of
+  what is to leave: a network can carry one way only. So if it does not take a piece in time, the
+  connection is over as well. And the driver has the system keep only 128 KB of what is written,
+  since nobody is told how long that takes. If the program itself has stood still, as on a virtual
+  machine that was paused, nobody has asked the broker for all that time. So before the driver
+  gives up a connection, the program has half a second to ask, and to read what has come meanwhile.
+  The driver has clocks of its own for all this: a connection that a program makes, such as one by
+  way of SSH, need not know of deadlines. But whoever reads or writes on it must not wait any more
+  once it is closed, as `net.Conn` says. On the one that an `ssh.Client` returns they do for as
+  long as the network stands still, and then the driver does as well. So have its `Close` close the
+  client too.
+- **It keeps a session.** An MQTT broker keeps what a program has subscribed to, and what it has yet to
+  send for that, if the program asks for it. autopaho does so from the second connection on, for the
+  client library to go on where it was. Then what nobody reads any more would arrive before anything
+  else, and a program without a client id may not be let in. So each connection begins afresh.
 - **It waits for a broker that says nothing.** A broker, or what is in front of it, can take a
   connection and then say nothing. nats.go waited for good then if it was to encrypt one to
   `wss://`, and autopaho if one to `mqtts://` went by way of a proxy. So the driver ends each one
@@ -123,6 +130,9 @@ itself:
   by a pattern as well gets each message twice over MQTT. Whoever compares the names then
   hands both on to both. So each subscription has an identifier, which says for which of them
   a message is.
+- **It gives requests to a program that closes.** Each goes to one of the programs that serve the
+  procedure, and the broker does not know that this one is about to end. So before the driver
+  disconnects it withdraws what it serves, and answers what has come by then.
 - **It is connected before it is subscribed.** What somebody sends in between is lost. So
   `Recover` waits for the broker to confirm the subscriptions, and over NATS for the answer to
   a flush. That goes for each one that starts later as well, and one that starts while the
@@ -144,6 +154,13 @@ itself:
   it on. Should it need longer, somebody who is refused is said to work for a moment.
 - **It sends a retained message to a subscription once.** So the driver keeps the last one of
   each topic for whoever else in the program comes to read it, for as long as anybody does.
+- **It says with a message that there is none any more.** Whoever looks after an MQTT broker can
+  have it forget the last message of a topic. Those who read the topic get one of no bytes then.
+  Taken for a message it is none that can be decoded, and if it is left out they go on with what
+  has been deleted. But any message can be of no bytes. So the driver asks for Retain As Published,
+  with which the broker says of which kind it is, and hands on a `driver.Deleted` to those who read
+  the topic as a retained one. It does so even to somebody who falls behind and misses the messages
+  around it, if they have been told of the one that is gone.
 - **It holds back the last message of a topic.** If Mosquitto is asked for a topic while something
   else still waits for the network, it sends the last message of that only with whatever comes next
   ([reported](https://github.com/eclipse-mosquitto/mosquitto/issues/3771), and not mended yet). That
@@ -172,6 +189,19 @@ itself:
   `{all...}` or `{site}/house/valve`, matches `requests/house/valve` as well, in any program
   on that server. As long as somebody reads one, such a call ends as it does over MQTT, with
   `ErrNoAnswer` once the caller gives up. Nobody knows more: the request was sent.
+- A program that closes goes on being given requests until the last of its handlers has returned, and
+  refuses them. Nobody hands them to another program that serves the procedure.
+- A request that has left can be handled late, if the network stands still, or the program that serves
+  it. When that program was stopped for 45 seconds, it handled a request 45 seconds after it was sent.
+  Whoever asked had `ErrNoAnswer` by then.
+- A NATS server goes on giving requests to a connection that is gone without a word, as when a machine
+  gets another address, until it notices. That takes three to four times its `ping_interval`, which is
+  6 to 8 minutes unless its configuration says otherwise. Until then half of the requests to a procedure
+  that the program serves on its next connection end with `ErrNoAnswer`.
+- A stream of JetStream that keeps requests, such as one on `requests.>`, tells whoever has sent one that
+  it has kept it, and the caller takes that for the answer. So have the stream say nothing, with `no_ack`.
+- With `no_header_support: true` in its configuration, a NATS server cannot say that nobody serves a
+  procedure, nor can a program say that it refuses a request. Such a call ends with `ErrNoAnswer`.
 - What a broker refuses, the driver asks for again on the next connection, and over MQTT also
   when somebody else in the program begins or ends to read the same. If it is allowed while the
   program is connected, the endpoint goes on failing until then.
@@ -197,16 +227,32 @@ itself:
   and with the last message of each retained topic. With 1000 messages a second that took 2
   milliseconds each, a state was 26 seconds behind after 51, and took what it had for new. What
   waits when the connection is lost is dropped as well.
+- A handler of the program over NATS, such as the `nats.ErrorHandler`, may take longer to hear of
+  something than it takes until there is more. No more than 1000 of them wait for it. After that it
+  hears how many errors it has missed, and the last of them, and of the connection what has become of
+  it in the end.
+- Nobody says what was deleted while the program was not connected. An MQTT broker does not even say
+  when it has sent the last message of each topic, so nobody can tell that one is missing. A `State`
+  goes on with it until there is another. If the program that has sent the message is still there, it
+  gives it back to the broker on its next connection. And of a message that has expired a broker says
+  nothing either.
 - An MQTT broker need not know shared subscriptions and subscription identifiers, and the driver
   needs both. If the broker says that it does not, whatever needs them is said to fail. It may
   also send a message once for all the subscriptions of a program that it matches, where Mosquitto
   sends one for each. The client library keeps one of the identifiers then, so if the program
-  reads the topic by name and by pattern, one of the two hears nothing.
+  reads the topic by name and by pattern, one of the two hears nothing. Nor may a procedure that the
+  program serves, if it reads a pattern that finds the requests as well, such as `{all...}`.
 - A network that stands still is noticed after about 4 to 8 seconds, and up to 5 later if it took
-  long for something large to leave just before. How soon depends on the `KeepAlive` over MQTT,
-  and on the `PingInterval` and the `FlusherTimeout` over NATS. Once it is back, the program
-  connects at its next attempt, which can be another 10 seconds over MQTT and 2 over NATS. All of
-  these are for the program to set, as the client library has it.
+  long for something large to leave just before. How soon depends on the `KeepAlive` over MQTT, and
+  on the `PingInterval` and the `FlusherTimeout` over NATS. The same goes for one that still brings
+  something and takes nothing. So a broker that stops to read on purpose, as RabbitMQ does [when it
+  runs out of memory](https://www.rabbitmq.com/docs/alarms), is given up as well. Once it is back,
+  the program connects at its next attempt, which can be another 10 seconds over MQTT and 2 over
+  NATS. All of these are for the program to set, as the client library has it.
+- Over NATS that is so only if the program sends more than the system keeps for it. One that sends
+  little hears of a network that takes nothing and still brings something once the server ends the
+  connection, because that hears nothing of the program: after the same 6 to 8 minutes as above. What it
+  has sent by then is lost. Over MQTT the broker does so after one and a half times the `KeepAlive`.
 - A network can still be too slow to tell from one that stands still. What is written waits in the
   system first, and nobody is told for how long. The driver has it keep 128 KB, which Linux
   doubles. If the network takes more than about 4 seconds for that, which is less than 60 KB a
@@ -215,6 +261,11 @@ itself:
   tunnel may, and so does Linux with a connection that the program makes itself: it comes to keep
   megabytes. So have such a connection keep little, with `SetWriteBuffer`, or have the driver wait
   for longer.
+- Some MQTT brokers count only whole messages for the `KeepAlive`, where Mosquitto goes by whatever
+  comes in. Then one that takes longer than one and a half times that, 7.5 seconds unless the program
+  says otherwise, ends the connection, whether it leaves or comes. If it is retained, it ends each one
+  after that as well, and never arrives, as one of 1.5 MB on a network of 100 KB a second. So have the
+  `KeepAlive` be longer for large messages on a slow network.
 - A NATS server ends the connection of a program that does not take what it has for it within its
   `write_deadline`, which is 10 seconds unless its configuration says otherwise. The rest is lost.
   Of four messages of 900 KB at once, one got through a network of 100 KB a second. With 60 seconds
@@ -231,8 +282,10 @@ itself:
   a time.
 - `Close` waits for up to 5 seconds until the broker has read what was sent, and for whoever is
   handling a request, decoding a message or being told something. What the broker has not read by
-  then is dropped. Otherwise it could arrive much later, after what the program has sent since it
-  was started again. What the `nats.ErrorHandler` has yet to hear of is dropped as well.
+  then is dropped, and the error says so. Otherwise it could arrive much later, after what the
+  program has sent since it was started again. What the `nats.ErrorHandler` has yet to hear of is
+  dropped as well. If a connection was lost before that, `Close` says nothing of what was on its
+  way: nobody knows what had arrived, and a program that only sends hears of that nowhere.
 - Over NATS each message is a write of its own. nats.go would gather them and write them later,
   and then nobody knows what became of one, or could still give it up. So 190,000 messages of
   100 bytes went out in a second, and not 800,000.
@@ -241,8 +294,9 @@ itself:
   driver sends every 2.5 seconds unless `KeepAlive` says otherwise. Of messages that came every 2
   milliseconds, those after a ping were up to 40 late, and so was one of a hundred answers with four
   calls at once. With `set_tcp_nodelay true` in the configuration of Mosquitto none was.
-- MQTT takes a retained message of no bytes for the wish to have none kept, so one is refused.
-  One that is larger than the broker takes is refused as well. If it is sent before the first
+- MQTT takes a retained message of no bytes for the wish to have none kept, so one is refused. One
+  that is larger than the broker takes is refused as well. If it is sent before the first
   connection nobody knows that yet, and the driver drops it when it does. So it does with one that
-  the broker ends the connection for, if it says so. `Send` has returned nil by then. If the broker
-  ends the connection and does not say why, each one ends like that.
+  the broker ends the connection for, if it says so. `Send` has returned nil by then, and it is
+  `Close` that says so, unless there has been another message. If the broker ends the connection
+  and does not say why, each one ends like that.

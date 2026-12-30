@@ -13,7 +13,8 @@
 // still looks at them, and losing the connection when a test asks for that, with
 // [Network.Interrupt]. Two things are settled that a real transport leaves open, so
 // that a test needs no sleeping: a message has reached every subscriber when Send
-// returns, and a call to a procedure nobody serves fails at once.
+// returns, which waits for each to decode it, and a call to a procedure nobody serves
+// fails at once.
 //
 // One mistake does not show here. A decoder that makes a call has it answered, while on
 // a transport that receives everything on one goroutine it waits in vain. See
@@ -37,7 +38,8 @@ import (
 //
 // Both ends of a topic have to declare the same [driver.Endpoint], and a
 // procedure can be served by one driver at a time. On many transports getting that
-// wrong ends in silence. Here it is refused, so that a test finds it.
+// wrong ends in silence. Here it is refused, so that a test finds it. That goes for what
+// an Endpoint says, and not for a pattern, which stands for many.
 //
 // What a name stands for is settled by whoever declares it first, and for as long as there
 // is the network: a contract does not end with one of the programs that keep to it. So tests
@@ -104,7 +106,7 @@ var (
 	errLost = errors.New("there is no connection")
 	errCut  = driver.NotSent(errLost)
 
-	errNobody = driver.NotSent(errors.New("nobody serves it"))
+	errNobody = driver.NotSent(driver.ErrUnserved)
 )
 
 // Interrupt has every program on the network lose its connection, as restarting a
@@ -137,6 +139,26 @@ func (n *Network) Interrupt() (mend func()) {
 		}
 	})
 	return sync.OnceFunc(n.mend)
+}
+
+// Delete has the last message of a retained topic be gone, as others can on a broker. Whoever
+// subscribes from now on does not hear it, and whoever receives the topic as a retained one is
+// told with [driver.Deleted]. While the network is interrupted nobody is, and as with many a
+// broker nobody hears of it afterwards.
+//
+// Like Interrupt it waits for a message that is being delivered.
+func (n *Network) Delete(topic string) {
+	_ = n.inTurn(context.Background(), func() {
+		delete(n.kept, topic)
+		if n.cuts > 0 {
+			return
+		}
+		for s := range n.subs {
+			if s.ep.Retained && driver.Match(s.ep.Name, topic) {
+				s.sink.Deliver(driver.Deleted{Topic: topic})
+			}
+		}
+	})
 }
 
 func (n *Network) mend() {
@@ -351,15 +373,24 @@ func (c *conn) DeclareCaller(ep driver.Endpoint) (driver.Call, error) {
 			return nil, err
 		}
 		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
 		case a := <-answer:
-			if a.err != nil {
-				return nil, a.err
-			}
-			return driver.Encoded{Topic: ep.Name, Data: a.data, Codec: n.codec}, nil
+			return n.answered(ep, a)
+		case <-ctx.Done():
+		}
+		select {
+		case a := <-answer: // which came first, or at the same time
+			return n.answered(ep, a)
+		default:
+			return nil, ctx.Err()
 		}
 	}, nil
+}
+
+func (n *Network) answered(ep driver.Endpoint, a answer) (driver.Message, error) {
+	if a.err != nil {
+		return nil, a.err
+	}
+	return driver.Encoded{Topic: ep.Name, Data: a.data, Codec: n.codec}, nil
 }
 
 type answer struct {
@@ -370,7 +401,7 @@ type answer struct {
 // passes says why a request, or the answer to one, is not handed over, if it is not. What
 // has been given up by now, while it was encoded perhaps, never is. mu is held.
 func (n *Network) passes(ctx context.Context) error {
-	if err := ctx.Err(); err != nil {
+	if err := driver.Leaving(ctx); err != nil {
 		return driver.NotSent(err)
 	}
 	if n.cuts > 0 {

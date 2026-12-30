@@ -20,22 +20,30 @@ func isValve(ep threepio.Endpoint) bool { return strings.Contains(ep.Name, "/val
 
 func TestMux_Conforms(t *testing.T) {
 	// Topics on one network, and the procedure on another.
+	var topics, procedures *memory.Network
+	codec := &drivertest.Codec{Codec: driver.JSON}
 	drivertest.Suite[reading, valveRequest, valveResponse]{
 		Pair: func(testing.TB) (a, b driver.Driver) {
-			topics, procedures := memory.NewNetwork(driver.JSON), memory.NewNetwork(driver.JSON)
+			topics, procedures = memory.NewNetwork(codec), memory.NewNetwork(codec)
 			end := func() driver.Driver {
 				return threepio.Mux(topics.Driver(), threepio.Route{Match: isValve, Driver: procedures.Driver()})
 			}
 			return end(), end()
 		},
+		Encoding:  codec.Encoding,
 		Topic:     driver.Endpoint(temperature),
 		Retained:  driver.Endpoint(door),
+		Delete:    func(testing.TB, driver.Driver, driver.Driver) { topics.Delete(door.Name) },
 		Pattern:   driver.Endpoint{Name: "{where}/temperature"},
 		Message:   func(i int) *reading { return &reading{i} },
 		Procedure: driver.Endpoint(setValve),
 		Request:   func(i int) *valveRequest { return &valveRequest{i} },
 		Response:  func(req *valveRequest) *valveResponse { return (*valveResponse)(req) },
-		Settle:    5 * time.Millisecond,
+		Interrupt: func(testing.TB, driver.Driver, driver.Driver) (mend func()) {
+			mendTopics, mendProcedures := topics.Interrupt(), procedures.Interrupt()
+			return func() { mendTopics(); mendProcedures() }
+		},
+		Settle: 5 * time.Millisecond,
 	}.Run(t)
 }
 
@@ -113,21 +121,49 @@ func TestMux(t *testing.T) {
 		x.Zero(served)
 	})
 
-	// life has two transports in one, whose opening and closing it notes.
+	// noted returns a transport that notes when it is opened and closed, and what is declared on it.
+	noted := func(l *log, name string, err error) driver.Driver {
+		return faulty.Driver{
+			OnOpen: func(ctx context.Context, next func(context.Context) error) error {
+				l.say("open " + name)
+				return errors.Join(next(ctx), err)
+			},
+			OnClose: func(next func() error) error {
+				l.say("close " + name)
+				return errors.Join(next(), err)
+			},
+			OnDeclare: func(*driver.Endpoint) error {
+				l.say("declare on " + name)
+				return nil
+			},
+		}.On(memory.NewNetwork(driver.JSON).Driver())
+	}
+	t.Run("the program can use the routes again, for another node", func(t *testing.T) {
+		x := require.New(t)
+		var l log
+		routes := []threepio.Route{{Match: isValve, Driver: noted(&l, "its own", nil)}}
+		n := newNode(t, threepio.Mux(noted(&l, "first", nil), routes...))
+		routes[0] = threepio.Route{Match: isValve, Driver: noted(&l, "that of another", nil)}
+		threepio.NewClient(n, setValve, time.Second)
+		open(t, n)
+		x.NoError(n.Close())
+		x.Equal([]string{"declare on its own", "open first", "open its own", "close its own", "close first"}, l.all())
+	})
+	t.Run("what no route matches is refused if there is no fallback", func(t *testing.T) {
+		x := require.New(t)
+		net := memory.NewNetwork(driver.JSON)
+		only := threepio.Route{Match: isValve, Driver: net.Driver()}
+		n := newNode(t, threepio.Mux(nil, only))
+		threepio.NewClient(n, setValve, time.Second)
+		open(t, n)
+		x.NoError(n.Close())
+
+		n = newNode(t, threepio.Mux(nil, only))
+		threepio.NewPublisher(n, temperature)
+		x.ErrorIs(n.Open(t.Context()), errors.ErrUnsupported)
+	})
 	life := func(l *log, first, second error) driver.Driver {
-		noted := func(name string, err error) driver.Driver {
-			return faulty.Driver{
-				OnOpen: func(ctx context.Context, next func(context.Context) error) error {
-					l.add(threepio.Endpoint{}, errors.New("open "+name))
-					return errors.Join(next(ctx), err)
-				},
-				OnClose: func(next func() error) error {
-					l.add(threepio.Endpoint{}, errors.New("close "+name))
-					return errors.Join(next(), err)
-				},
-			}.On(memory.NewNetwork(driver.JSON).Driver())
-		}
-		return threepio.Mux(noted("first", first), threepio.Route{Match: isValve, Driver: noted("second", second)})
+		return threepio.Mux(noted(l, "first", first), threepio.Route{Match: isValve, Driver: noted(l, "second", second)})
 	}
 	t.Run("they open together and close in reverse", func(t *testing.T) {
 		x := require.New(t)

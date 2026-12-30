@@ -36,16 +36,16 @@
 //
 // # What holds on every transport
 //
-//   - An endpoint that cannot be used is found by [Node.Open], not by the first
-//     message that does not arrive.
-//   - An error says whether a request can be sent again: see [ErrNotSent] and
-//     [ErrNoAnswer]. Nothing is ever sent again behind the program's back, nor
-//     kept for when there is somebody to take it.
+//   - What the transport cannot do is found by [Node.Open], not by the first message
+//     that does not arrive.
+//   - An error says what is known about a request, and so whether it can be sent again:
+//     see [Client.Call]. None is ever sent again behind the program's back, nor kept for
+//     when there is somebody to take it.
 //   - No reader holds up the transport or another reader.
 //   - What goes wrong where nobody waits for it is told to [Hooks], and so is that it
 //     works again.
-//   - Once [Node.Close] has returned, what was sent is out, and nothing of the
-//     node is running.
+//   - Once [Node.Close] has returned, nothing of the node is running, and what was sent
+//     and answered is out, or its error says that it may not have arrived.
 //
 // # Many at once
 //

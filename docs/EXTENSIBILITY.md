@@ -138,13 +138,15 @@ The program, its contract and its tests are the same in all three. What moves is
 a function in `main` that says which endpoints have:
 
 ```go
-moved := func(ep threepio.Endpoint) bool { return ep.Name == greenhouse.SetValve.Name }
+moved := func(ep threepio.Endpoint) bool { return driver.Match(greenhouse.SetValve.Name, ep.Name) }
 n := threepio.New(threepio.Mux(older.Driver(), threepio.Route{Match: moved, Driver: newer.Driver()}))
 ```
 
 An endpoint is on one of the two and never on both, so nothing is done twice. A topic can
 have the same name as a procedure, and `ep.Procedure` tells them apart. With nothing but
-that in the function, all calls move and all topics stay.
+that in the function, all calls move and all topics stay. What was made with `Under` has another
+name, and takes a pattern in the function: `greenhouse.SetValve.Under("house/{id}").Name`. A route
+that matches nothing is no error, and what it was meant for stays where it was.
 
 ## Asking transports for something new
 
@@ -170,11 +172,13 @@ For whoever changes the package and does not want to break those who use it:
 
 | | may get | since |
 |---|---|---|
-| `Endpoint`, `Reading`, `Hooks`, `Route`, `drivertest.Suite` | a field that means what held before when it is left out, as `Endpoint` got `Procedure` | nobody has to mention it |
+| `Endpoint`, `Reading`, `Hooks`, `Route`, `drivertest.Suite` | a field that means what held before when it is left out, as `Endpoint` got `Procedure` | nobody has to mention it who writes the names of the fields |
 | `NewState` and the others that declare | an `Option` | the calls that are there stay as they are |
 | `Sink`, `Handler` | a method, as they got `Recover` | drivers call them, and a layer that changes one embeds it |
 | `Driver`, `Publisher`, `Subscriber`, `Caller`, `Server`, `Message`, `Codec` | nothing, but another interface next to them | others implement them, and none would compile |
-| an error | one that says more and wraps it | `errors.Is` finds the one from before |
+| what a driver delivers | another kind of `Message` that says what it is as it is decoded, as [`Deleted`](../driver/deleted.go) does | a layer hands on what it does not know |
+| an error | one that says more and comes with it, as `ErrUnserved` does with `ErrNotSent` | `errors.Is` finds the one from before |
+| what a driver is asked to do as it sends | something in the `ctx` that a function of `driver` looks for, as [`Leaving`](../driver/leaving.go) does | one that does not call it goes on as before |
 
 A field that a driver has to honour is not enough by itself. A driver from before
 would take the endpoint and leave that part out, which is what nobody notices.

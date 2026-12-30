@@ -40,6 +40,7 @@ classDiagram
     }
     class Client {
         +Call(ctx, req)
+        +CallThrough(ctx, req)
     }
     class Node {
         +Open(ctx)
@@ -85,8 +86,8 @@ runs nearly everywhere else.
 
 **Declare, then open.** Every endpoint is known before anything runs. Some
 transports need that, because they fix their endpoints as they start, and the
-others lose nothing. It also puts everything that cannot work into one error at
-startup. `Optional` takes out what the transport does not have, and never what the
+others lose nothing. It also puts everything that the transport cannot do into one error
+at startup. `Optional` takes out what the transport does not have, and never what the
 program got wrong, which a log would show as one more thing that is not there. The
 price is that a program cannot begin to use a new topic halfway. It opens another
 node for that, which is cheap, or reads a pattern.
@@ -111,6 +112,14 @@ certainly not sent decides whether it may be sent again, and only the driver
 knows. `database/sql` has the same rule for `driver.ErrBadConn`. The package never
 sends anything again itself, because whether doing it twice is harmless is known
 to nobody but the program.
+
+**What cannot be taken back is waited for.** A program that gives up on a call wants to go on with
+something else, so `Call` returns at once, whether the request has left or not. But if that is to
+switch a machine off, whoever goes would never hear that the machine has refused, and could take
+it for off. So `CallThrough` can be given up only until the request leaves. When that is only
+the driver knows, and it says so with `driver.Leaving`. One from before that goes on as it was:
+`CallThrough` is `Call` there. The other way, to have every call wait, would keep a program from
+going on that has no use for the answer any more.
 
 **What became of one request says nothing about another.** A program that asks for
 several things often gives up on the rest when one fails, and passes on its error as
@@ -138,15 +147,15 @@ good default, and a topic published on change says `NeverStale` where everybody
 can see it.
 
 **Failing is something an endpoint is, not something it does.** A topic nobody can
-decode fails as often as it is sent, and a lost connection takes every endpoint with
-it. So a program is told when that begins and when it is over, once each and in that
-order, and can keep a log or a light by it. What is wrong with the transport and what
+decode fails as often as it is sent, and a lost connection takes everything that is read or
+served with it. So a program is told when that begins and when it is over, once each and in
+that order, and can keep a log or a light by it. What is wrong with the transport and what
 is wrong with the messages are kept apart, since neither says anything of the other: a
-request that is handled well does not mean that another one would arrive. So are the
-topics that a pattern finds, since one of many that sends nonsense is not mended by the
-next message from another.
+request that was there before and is handled well does not mean that another one would
+arrive. So are the topics that a pattern finds, since one of many that sends nonsense is not
+mended by the next message from another.
 
-**A last message outlives a connection, and nothing else does.** What is
+**A last message outlives a connection, and no other does.** What is
 published on change is often sent once, as a program starts, when there may be no
 connection yet. Having the program send it again would mean telling it about
 connections, so the driver keeps it, and gives it to a broker that has forgotten
@@ -154,8 +163,8 @@ it.
 
 **Anything else leaves when it is sent, or not at all.** Whoever makes a request
 decides on what is true then, and the other side acts on it when it arrives. So
-one that nobody takes fails at once, and because it is gone for good, making it
-again is safe. Client libraries that reconnect by themselves like to keep it until
+one that nobody takes fails at once wherever the transport can tell, and because it is gone
+for good, making it again is safe. Client libraries that reconnect by themselves like to keep it until
 they are back, which is right for a log and wrong for a valve.
 
 **Answering is part of handling.** A driver is not returned an answer. It hands
@@ -206,7 +215,8 @@ a thing should come out.
   codes has more to say, on which no two transports agree.
 - **Catching a panic in a handler.** Whoever wants that wraps the handler. A
   program that panics unasked had better end.
-- **Draining, as a call of its own.** It is what `Close` does.
+- **Draining, as a call of its own.** `Close` waits for whatever is under way, and has it
+  know by its context that it is to end.
 
 ## Others
 

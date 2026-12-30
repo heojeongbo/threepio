@@ -93,18 +93,24 @@ func onEach(t *testing.T, f func(t *testing.T, b broker)) {
 	for kind, b := range brokers {
 		t.Run(kind, func(t *testing.T) {
 			t.Parallel()
-			b.name = docker(t, append([]string{
-				"run", "-d", "--label", "threepio", "-p", "127.0.0.1::" + b.port,
-				"--sysctl", "net.ipv4.tcp_wmem=4096 16384 131072", // so that much of what the broker sends has to wait there
-				b.image,
-				"sh", "-c", `printf %s "$0" >/broker.conf; while :; do test -e /tmp/down || "$@"; sleep 0.01; done`, b.config,
-			}, b.command...)...)
-			t.Cleanup(func() { docker(t, "rm", "-f", "-v", b.name) })
-			b.address = docker(t, "port", b.name, b.port)
-			b.answers(t)
-			f(t, b)
+			f(t, b.run(t))
 		})
 	}
+}
+
+// run returns one of the kind, which runs until the test is over.
+func (b broker) run(t *testing.T) broker {
+	t.Helper()
+	b.name = docker(t, append([]string{
+		"run", "-d", "--label", "threepio", "-p", "127.0.0.1::" + b.port,
+		"--sysctl", "net.ipv4.tcp_wmem=4096 16384 131072", // so that much of what the broker sends has to wait there
+		b.image,
+		"sh", "-c", `printf %s "$0" >/broker.conf; while :; do test -e /tmp/down || "$@"; sleep 0.01; done`, b.config,
+	}, b.command...)...)
+	t.Cleanup(func() { docker(t, "rm", "-f", "-v", b.name) })
+	b.address = docker(t, "port", b.name, b.port)
+	b.answers(t)
+	return b
 }
 
 func docker(t testing.TB, args ...string) string {
@@ -168,25 +174,140 @@ func next(t *testing.T, sub *threepio.Subscription[reading]) threepio.Message[re
 	}
 }
 
+// conforms runs the suite for a driver whose topics are on b, and whose codec is given. kill ends all
+// brokers that it needs.
+func conforms(t *testing.T, b broker, codec *drivertest.Codec, program func() driver.Driver, kill func(t testing.TB) (start func())) {
+	s := drivertest.Suite[reading, request, response]{
+		Pair:      func(testing.TB) (driver.Driver, driver.Driver) { return program(), program() },
+		Topic:     driver.Endpoint{Name: "greenhouse/temperature"},
+		Pattern:   driver.Endpoint{Name: "{where}/temperature"},
+		Message:   func(i int) *reading { return &reading{i} },
+		Procedure: driver.Endpoint{Name: "greenhouse/valve/set"},
+		Request:   func(i int) *request { return &request{i} },
+		Response:  func(req *request) *response { return &response{req.N * 2} },
+		Encoding:  codec.Encoding,
+		Interrupt: func(t testing.TB, _, _ driver.Driver) (mend func()) { return kill(t) },
+		Settle:    60 * time.Millisecond,
+	}
+	if b.retains {
+		s.Retained = driver.Endpoint{Name: "greenhouse/door", Retained: true}
+		s.Delete = func(t testing.TB, _, _ driver.Driver) {
+			docker(t, "exec", b.name, "mosquitto_pub", "-t", s.Retained.Name, "--retain", "--null-message")
+		}
+	}
+	s.Run(t)
+}
+
 func TestDriver(t *testing.T) {
 	onEach(t, func(t *testing.T, b broker) {
-		s := drivertest.Suite[reading, request, response]{
-			Pair: func(testing.TB) (driver.Driver, driver.Driver) {
-				return b.program(b), b.program(b)
-			},
-			Topic:     driver.Endpoint{Name: "greenhouse/temperature"},
-			Pattern:   driver.Endpoint{Name: "{where}/temperature"},
-			Message:   func(i int) *reading { return &reading{i} },
-			Procedure: driver.Endpoint{Name: "greenhouse/valve/set"},
-			Request:   func(i int) *request { return &request{i} },
-			Response:  func(req *request) *response { return &response{req.N * 2} },
-			Interrupt: func(t testing.TB, _, _ driver.Driver) (mend func()) { return b.kill(t) },
-			Settle:    60 * time.Millisecond,
+		codec := &drivertest.Codec{Codec: driver.JSON}
+		b.codec = codec
+		conforms(t, b, codec, func() driver.Driver { return b.program(b) }, b.kill)
+	})
+}
+
+// A program can be on two brokers at once, here with its topics on one and its procedures on the other.
+func TestMux(t *testing.T) {
+	t.Parallel()
+	topics, procedures := brokers["MQTT"].run(t), brokers["NATS"].run(t)
+	codec := &drivertest.Codec{Codec: driver.JSON}
+	topics.codec, procedures.codec = codec, codec
+	program := func() driver.Driver {
+		return threepio.Mux(topics.program(topics), threepio.Route{
+			Match:  func(ep threepio.Endpoint) bool { return ep.Procedure },
+			Driver: procedures.program(procedures),
+		})
+	}
+	t.Run("that is one driver like any other", func(t *testing.T) {
+		conforms(t, topics, codec, program, func(t testing.TB) (start func()) {
+			one, other := topics.kill(t), procedures.kill(t)
+			return func() { one(); other() }
+		})
+	})
+
+	// What becomes of one broker is nothing to whoever uses the other.
+	t.Run("one goes on while the other is down", func(t *testing.T) {
+		x := require.New(t)
+		temperature := threepio.Topic[reading]{Name: "greenhouse/temperature"}
+		gate := threepio.Topic[reading]{Name: "greenhouse/gate", Retained: true} // on which nothing is left from before
+		valve := threepio.Procedure[request, response]{Name: "greenhouse/valve/set"}
+		trouble := make(chan string, 100)
+		hooks := threepio.Hooks{
+			Failing:   func(ep threepio.Endpoint, _ error) { trouble <- ep.Name + " fails" },
+			Recovered: func(ep threepio.Endpoint) { trouble <- ep.Name + " works" },
 		}
-		if b.retains {
-			s.Retained = driver.Endpoint{Name: "greenhouse/door", Retained: true}
+		a, b := threepio.New(program()), threepio.New(program())
+		defer a.Close()
+		defer b.Close()
+		a.Hooks, b.Hooks = hooks, hooks
+		publisher, last := threepio.NewPublisher(a, temperature), threepio.NewPublisher(a, gate)
+		client := threepio.NewClient(a, valve, 5*time.Second)
+		stream, state := threepio.NewStream(b, temperature), threepio.NewState(b, gate, threepio.NeverStale)
+		threepio.Handle(b, valve, func(_ context.Context, req *request) (*response, error) { return &response{req.N * 2}, nil })
+		x.NoError(b.Open(t.Context()))
+		x.NoError(a.Open(t.Context()))
+		sub, err := stream.Subscribe(100)
+		x.NoError(err)
+		defer sub.Close()
+
+		sent := 0
+		send := func() error { sent++; return publisher.Send(t.Context(), &reading{sent}) }
+		call := func() error {
+			resp, err := client.Call(t.Context(), &request{21})
+			if err == nil && resp.N != 42 {
+				err = fmt.Errorf("the answer is %d", resp.N)
+			}
+			return err
 		}
-		s.Run(t)
+		arrives := func() {
+			x.Eventually(func() bool { return send() == nil && len(sub.C) > 0 }, 10*time.Second, 10*time.Millisecond)
+			for m := next(t, sub); m.Value.N < sent; m = next(t, sub) {
+			}
+		}
+		hears := func(what ...string) { // each of them once
+			var got []string
+			for range what {
+				select {
+				case s := <-trouble:
+					got = append(got, s)
+				case <-time.After(10 * time.Second):
+					x.Fail("nobody says so", "%v, but %v", what, got)
+				}
+			}
+			x.ElementsMatch(what, got)
+			x.Empty(trouble)
+		}
+		is := func(n int) bool { m, ok := state.Last(); return ok && m.Value.N == n }
+		arrives()
+		x.NoError(call())
+		x.NoError(last.Send(t.Context(), &reading{1}))
+		x.Eventually(func() bool { return is(1) }, 10*time.Second, time.Millisecond)
+
+		start := topics.kill(t)
+		hears("greenhouse/temperature fails", "greenhouse/gate fails")
+		x.NoError(call())
+		x.ErrorIs(send(), threepio.ErrNotSent)
+		x.NoError(last.Send(t.Context(), &reading{2}), "it is kept until there is a connection")
+		x.True(is(1), "it is the last one that has arrived")
+		start()
+		hears("greenhouse/temperature works", "greenhouse/gate works")
+		x.Eventually(func() bool { return is(2) }, 10*time.Second, time.Millisecond, "only the one from before is there")
+		arrives()
+
+		start = procedures.kill(t)
+		hears("greenhouse/valve/set fails")
+		x.ErrorIs(call(), threepio.ErrNotSent)
+		arrives()
+		start()
+		hears("greenhouse/valve/set works")
+		x.Eventually(func() bool { return call() == nil }, 10*time.Second, 10*time.Millisecond)
+
+		topics.kill(t)
+		hears("greenhouse/temperature fails", "greenhouse/gate fails")
+		x.NoError(last.Send(t.Context(), &reading{3}))
+		x.ErrorContains(a.Close(), `"greenhouse/gate"`, "since no broker has got it")
+		x.NoError(b.Close())
+		x.Empty(trouble)
 	})
 }
 

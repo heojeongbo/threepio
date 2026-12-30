@@ -93,6 +93,30 @@ func TestStream_Subscribe(t *testing.T) {
 		x.Equal("house/1/greenhouse/door", m.Name)
 		x.Equal(&position{Open: true}, m.Value)
 	})
+	t.Run("unless it was deleted on the transport", func(t *testing.T) {
+		x := require.New(t)
+		net := memory.NewNetwork(driver.JSON)
+		a, b := newNode(t, net.Driver()), newNode(t, net.Driver())
+		of1 := threepio.NewPublisher(a, door.Under("house/1"))
+		of2 := threepio.NewPublisher(a, door.Under("house/2"))
+		s := threepio.NewStream(b, door.Under("house/{id}"))
+		open(t, a, b)
+		send(t, of1, position{Open: true})
+		send(t, of2, position{Open: false})
+		early, err := s.Subscribe(8)
+		x.NoError(err)
+		x.Len(queued(early), 2)
+
+		net.Delete("house/1/greenhouse/door")
+		x.Empty(queued(early), "there is no message that says so")
+		late, err := s.Subscribe(8)
+		x.NoError(err)
+		x.Equal([]position{{Open: false}}, queued(late), "that of the other topic is still there")
+
+		send(t, of1, position{Open: true})
+		x.Equal([]position{{Open: true}}, queued(early))
+		x.Equal([]position{{Open: true}}, queued(late))
+	})
 	t.Run("what was kept is forgotten while nobody reads", func(t *testing.T) {
 		x := require.New(t)
 		a, b := newPair(t)
@@ -140,28 +164,43 @@ func TestStream_Subscribe(t *testing.T) {
 		x.NoError(sub.Close())
 		x.False(received, "whoever could not subscribe is not still reading it")
 	})
-	t.Run("what arrived before it could not is not kept for that", func(t *testing.T) {
-		x := require.New(t)
-		fault := errFault
-		n := newFaulty(t, faulty.Driver{OnReceive: func(next driver.Receive) driver.Receive {
-			return func(s driver.Sink) (func() error, error) {
-				if fault != nil {
-					s.Deliver(driver.Encoded{Topic: door.Name, Data: []byte(`{"Open":true}`), Codec: driver.JSON})
-					return nil, fault
+	for name, fault := range map[string]func() error{
+		"what arrived before it could not is not kept for that": func() error { return errFault },
+		"nor is it if a decoder has panicked":                   func() error { panic("boom") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			x := require.New(t)
+			failing, received := true, false
+			n := newFaulty(t, faulty.Driver{OnReceive: func(next driver.Receive) driver.Receive {
+				return func(s driver.Sink) (func() error, error) {
+					if failing {
+						s.Deliver(driver.Encoded{Topic: door.Name, Data: []byte(`{"Open":true}`), Codec: driver.JSON})
+						return nil, fault()
+					}
+					stop, err := next(s)
+					received = true
+					return func() error {
+						received = false
+						return stop()
+					}, err
 				}
-				return next(s)
-			}
-		}})
-		s := threepio.NewStream(n, door)
-		open(t, n)
-		_, err := s.Subscribe(1)
-		x.ErrorIs(err, errFault)
+			}})
+			s := threepio.NewStream(n, door)
+			open(t, n)
+			func() {
+				defer func() { _ = recover() }()
+				_, err := s.Subscribe(1)
+				x.ErrorIs(err, errFault)
+			}()
 
-		fault = nil
-		sub, err := s.Subscribe(1)
-		x.NoError(err)
-		x.Empty(queued(sub), "the door may have closed since")
-	})
+			failing = false
+			sub, err := s.Subscribe(1)
+			x.NoError(err)
+			x.Empty(queued(sub), "the door may have closed since")
+			x.NoError(sub.Close())
+			x.False(received, "whoever could not subscribe is not still reading it")
+		})
+	}
 	t.Run("the last to leave hears that stopping went wrong", func(t *testing.T) {
 		x := require.New(t)
 		n := newFaulty(t, faulty.Driver{OnReceive: func(next driver.Receive) driver.Receive {
@@ -312,6 +351,58 @@ func TestEvery(t *testing.T) {
 			time.Sleep(time.Second)
 			synctest.Wait()
 			x.Equal([]position{{Open: true}}, queued(late))
+		})
+	})
+	t.Run("even if that of another topic has been deleted since", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			x := require.New(t)
+			net := memory.NewNetwork(driver.JSON)
+			a, b := newNode(t, net.Driver()), newNode(t, net.Driver())
+			of1 := threepio.NewPublisher(a, door.Under("house/1"))
+			of2 := threepio.NewPublisher(a, door.Under("house/2"))
+			s := threepio.NewStream(b, door.Under("house/{id}"), threepio.Every(time.Second))
+			open(t, a, b)
+			_, err := s.Subscribe(10)
+			x.NoError(err)
+			send(t, of1, position{Open: true})
+			send(t, of1, position{Open: false}) // which waits
+			send(t, of2, position{Open: true})
+			net.Delete("house/2/greenhouse/door")
+
+			late, err := s.Subscribe(10)
+			x.NoError(err)
+			time.Sleep(time.Second)
+			synctest.Wait()
+			x.Equal([]position{{Open: false}}, queued(late))
+		})
+	})
+	t.Run("what waits is not handed out once it has been deleted", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			x := require.New(t)
+			net := memory.NewNetwork(driver.JSON)
+			a, b := newNode(t, net.Driver()), newNode(t, net.Driver())
+			p := threepio.NewPublisher(a, door)
+			s := threepio.NewStream(b, door, threepio.Every(time.Second))
+			open(t, a, b)
+			sub, err := s.Subscribe(10)
+			x.NoError(err)
+			send(t, p, position{Open: true})
+			send(t, p, position{Open: false})
+			net.Delete(door.Name)
+			x.Equal([]position{{Open: true}}, queued(sub))
+
+			// The next one waits for its turn as if there had been none in between.
+			after := func(d time.Duration) []position {
+				time.Sleep(d)
+				synctest.Wait()
+				return queued(sub)
+			}
+			send(t, p, position{Open: true})
+			x.Empty(after(499 * time.Millisecond))
+			x.Equal([]position{{Open: true}}, after(time.Millisecond))
+			send(t, p, position{Open: false})
+			net.Delete(door.Name)
+			x.Empty(after(time.Minute))
 		})
 	})
 	t.Run("what waits is not lost because somebody else has left", func(t *testing.T) {
@@ -513,6 +604,38 @@ func TestHooks(t *testing.T) {
 		s.Fail(errFault)
 		send(t, wrong, words{"warm"})
 		x.Equal([]string{failing, again, said.all()[0]}, said.all()[2:], "it arrives, for one thing")
+	})
+	t.Run("a last message that makes no sense is no trouble any more once it is deleted", func(t *testing.T) {
+		x := require.New(t)
+		var said log
+		net := memory.NewNetwork(driver.JSON)
+		a, b := newNode(t, net.Driver()), newNode(t, net.Driver())
+		b.Hooks = said.trouble()
+		cellar := threepio.NewPublisher(a, threepio.Topic[words]{Name: door.Name, Retained: true})
+		north := threepio.NewPublisher(a, threepio.Topic[words]{Name: "house/north/greenhouse/door", Retained: true})
+		threepio.NewState(b, door, threepio.NeverStale)
+		all := threepio.NewStream(b, door.Under("house/{name}"))
+		open(t, a, b)
+		_, err := all.Subscribe(1)
+		x.NoError(err)
+
+		send(t, cellar, words{"ajar"})
+		send(t, north, words{"ajar"})
+		x.Len(said.all(), 2)
+		net.Delete(door.Name)
+		net.Delete("house/north/greenhouse/door")
+		x.Equal([]string{"greenhouse/door works again", "house/north/greenhouse/door works again"}, said.all()[2:])
+		net.Delete(door.Name)
+		x.Len(said.all(), 4, "that something is deleted is no trouble")
+	})
+	t.Run("a topic that is not retained has no last message to delete", func(t *testing.T) {
+		x := require.New(t)
+		var said log
+		right, _, s := receiving(t, said.trouble())
+		s.Deliver(driver.Deleted{Topic: temperature.Name})
+		x.Equal([]string{`threepio: subscribe "greenhouse/temperature": decode the message: deleted`}, said.all())
+		send(t, right, reading{21})
+		x.Equal(again, said.all()[1])
 	})
 	t.Run("the topics of a pattern do not speak for each other", func(t *testing.T) {
 		x := require.New(t)

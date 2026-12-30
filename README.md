@@ -37,7 +37,7 @@ flowchart LR
 ```
 
 Nothing is global and nothing registers itself. The library depends on nothing
-but the standard library, and its tests see to that.
+but the standard library, and `scripts/test.sh` sees to that.
 
 ## Usage
 
@@ -57,7 +57,7 @@ cannot, only the transport sees both of them: name the message in `Type`, for a
 transport that compares it, or use a codec that refuses what does not fit.
 
 **The program is given its transport.** It declares what it needs, and `Open`
-fails if any of it cannot be had:
+fails if there is any of it that the transport cannot do:
 
 ```go
 // New returns a thermostat on the transport of d.
@@ -108,9 +108,9 @@ The whole of it is in [`examples`](examples).
 |---|---|---|
 | needs to know what is true now | `NewState(n, topic, staleAfter)` | `Get`: the newest message, unless it is too old |
 | reads back what it changed | the same | `Wait`: the newest message that arrived after a given time |
-| handles every message | `NewStream(n, topic)` | `Subscribe`: a queue of its own, for as long as it reads |
+| handles every message | `NewStream(n, topic)` | `Subscribe(room)`: a queue of its own with room for so many, to read from its `C` |
 | sends | `NewPublisher(n, topic)` | `Send` |
-| asks others for something | `NewClient(n, procedure, timeout)` | `Call` |
+| asks others for something | `NewClient(n, procedure, timeout)` | `Call`, or `CallThrough` for what cannot be taken back |
 | does something for others | `Handle(n, procedure, fn)` | |
 
 `Optional()` lets the program run where the transport does not have an endpoint,
@@ -124,23 +124,38 @@ failed, so it is the first thing its error says:
 | `errors.Is(err, …)` | What happened | Asking again |
 |---|---|---|
 | `ErrNotSent` | nobody got it, and nobody will | repeats nothing |
+| and `ErrUnserved` | because nobody serves the procedure, if the transport can tell | repeats nothing |
 | `ErrNoAnswer` | it left, and nobody knows what became of it | may do it twice |
 | `ErrRefused` | the other side answered with an error, and may have done part of it | depends on what that error says |
+| none of them | the transport failed on the way, or the answer cannot be decoded | may do it twice |
 
-An error is never two of these. One that is about something else can be part of it:
-that of another request, for which a program gave up on this one, or what a decoder of
-its own came to. That is in the text, and does not count as what became of this
-request.
+`ErrUnserved` is a reason, and otherwise an error is never two of these. One that is about
+something else can be part of it: that of another request, for which a program gave up on
+this one, or what a decoder of its own came to. That is in the text, and does not count as
+what became of this request.
+
+Whoever gives up on a `Call` hears one of these at once, whether the request has left or not.
+But some requests cannot be taken back once they have left, such as one that switches a machine
+off. `CallThrough` is for those. It can be given up until then, and after that it waits for what
+becomes of the request, for no longer than the client's timeout.
 
 No request is ever sent again behind the program's back. None is kept either,
 for when there is somebody to take it: a valve that opens an hour after somebody
-gave up on it is worse than one that does not.
+gave up on it is worse than one that does not. But one that has left can still be late, if the
+network stands still, or the program that is to handle it. By then whoever asked has
+`ErrNoAnswer`. If that must not happen, have the request say until when it holds.
+
+If several programs serve a procedure, one that closes refuses what still comes to it, although
+another could have taken it. That is an `ErrRefused` as well, of which nothing has been done.
 
 ## What goes wrong by itself
 
-An error goes to whoever called. What goes wrong without anybody having called, such
-as a message that cannot be decoded, a handler that fails or a connection that is
-lost, is told to the node's `Hooks`:
+An error goes to whoever called, so a program that only sends or calls hears of a lost
+connection when it does. Only what it sends on a retained topic is no error then: that is taken for
+when there is a connection, and if none ever comes, `Close` says so. What goes wrong without
+anybody having called, such as a message that cannot be decoded, a handler that fails or a
+connection that nothing arrives on any more, is told to the node's `Hooks`, for each endpoint that
+the program reads or serves:
 
 ```go
 n.Hooks = threepio.Hooks{
@@ -149,18 +164,20 @@ n.Hooks = threepio.Hooks{
 }
 ```
 
-It is said once that an endpoint has begun to fail, however often it does, and once
-that it works again. Of a pattern that is said for each topic by its own name, so one
-broken sender among many is named and does not drown out the rest. A topic and a procedure
-can have the same name, and `ep.Procedure` says which of them it is. `Unavailable` names
-what is `Optional` and not there. Once `Close` has returned, none of them is called any
-more, unless the program declares something after it has begun to close. That is enough
-for a log or a gauge. To see every message, put
+It is said once that an endpoint has begun to fail, however often it does until it works
+again, and once that it does. If a pattern finds a topic whose messages cannot be decoded,
+that is said by the name of the topic, so one broken sender among many is named and does not
+drown out the rest. A topic and a procedure can have the same name, and `ep.Procedure` says
+which of them it is. `Unavailable` names what is `Optional` and not there, and what is
+declared too late. Once `Close` has returned, none of them is called any more, unless the
+program declares something after it has begun to close. That is enough for a log or a gauge.
+To see every message, put
 [a layer](docs/DRIVERS.md#a-layer-in-front-of-a-driver) in front of the driver.
 
 ## Whose a message is
 
-Messages are decoded once and not copied, so it matters who may change what:
+A `State` or a `Stream` decodes each message once and copies it for nobody, so it matters
+who may change what:
 
 | | |
 |---|---|
@@ -218,10 +235,11 @@ all := threepio.NewStream(n, greenhouse.Temperature.Under("house/{name}"))
 
 ## What holds on every transport
 
-- **Found at startup.** An endpoint that cannot be used is in the error of
-  `Open`, along with every other one, and not in the silence of a message that
-  never arrives. Only a `Stream` is received no sooner than somebody reads it, so
-  `Subscribe` can fail as well.
+- **Found at startup.** What the transport cannot do is in the error of `Open`, all of it
+  at once, and not in the silence of a message that never arrives. Only a `Stream` is
+  received no sooner than somebody reads it, so `Subscribe` can fail as well. What the
+  other side has to say comes later, to [`Hooks`](#what-goes-wrong-by-itself): that a
+  broker refuses something, or is not there yet, which keeps no program from starting.
 - **No reader holds up another.** One that falls behind loses the oldest
   messages of its own queue, and can ask how many.
 - **Current, or not there.** `Get` never returns a message older than the program
@@ -234,16 +252,24 @@ all := threepio.NewStream(n, greenhouse.Temperature.Under("house/{name}"))
   [`Hooks`](#what-goes-wrong-by-itself) where that matters. `Recovered` says that
   messages arrive again, and not that one has.
 - **No more than asked for.** With `Every`, a reader gets the newest message that
-  often, however many the transport delivers.
+  often, however many the transport delivers. That holds over time: two of them can come in half
+  of that.
 - **A last message is not lost.** Whoever subscribes to a retained topic late
   hears it, even if it was sent before there was a connection, or if the broker
-  has been started again since.
+  has been started again since, for as long as whoever sent it is there. It arrives once
+  more after a lost connection, so it is not always news.
+- **A deleted one is gone, as far as the transport says so.** If somebody has the last message
+  deleted, a `State` has none any more, and whoever subscribes later does not hear it. A broker
+  hardly says so of one that was deleted while the program was not connected, or that has expired.
+  Whoever has read that one goes on with it, even once there is a connection again. And whoever has
+  sent it may not hear of that either, and send it once more when it connects again.
 - **Decoded once.** However many subscribe to a `State` or a `Stream`, they
   [share](#whose-a-message-is) each message. Whoever needs both the newest message and
   every one has them from one `State`, with its `Subscribe`.
-- **Nothing after Close, and nothing lost by it.** When `Close` returns, every
-  send, call and handler has too, what they sent is out, and nothing of the node
-  is running. It waits for a handler for as long as that takes, unless the program
+- **Nothing after Close, and nothing lost by it without a word.** When `Close`
+  returns, every send, call and handler has too, and nothing of the node is running.
+  What they sent and answered is out, or the error says that it may not have arrived. It
+  waits for a handler for as long as that takes, unless the program
   [leaves without it](docs/ARCHITECTURE.md#closing).
 
 ## What it leaves out
